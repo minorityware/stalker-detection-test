@@ -1,6 +1,14 @@
 // 照合ロジック（ブラウザとNodeテストで共用）
-// 特徴は「服装の色分布＋体格比」で、顔認識テンプレートは作らない。
+// 特徴は服装・体格・シルエット等の非顔特徴のみ。顔認識テンプレートは作らない。
+// feature形式（v2）: { hair:[...], upper:[...], lower:[...], shoes:[...],
+//                     accessory:[...], silhouette:[...], pattern:[...] }
+// 旧形式（数値配列）も受け付ける：前半=上半身、後半=下半身、末尾=体格比。
 (function (root) {
+  const DEFAULT_WEIGHTS = {
+    hair: 0.15, upper: 0.30, lower: 0.25, shoes: 0.10,
+    accessory: 0.10, silhouette: 0.07, pattern: 0.03,
+  };
+
   function cosine(a, b) {
     let dot = 0, na = 0, nb = 0;
     const n = Math.min(a.length, b.length);
@@ -8,6 +16,38 @@
     if (!na || !nb) return 0;
     return dot / (Math.sqrt(na) * Math.sqrt(nb));
   }
+
+  // スカラー列（シルエット比・模様度など）の近さ：差の平均を0..1に変換
+  function scalarSim(a, b) {
+    const n = Math.min(a.length, b.length);
+    if (!n) return 0;
+    let d = 0;
+    for (let i = 0; i < n; i++) d += Math.min(1, Math.abs(a[i] - b[i]));
+    return 1 - d / n;
+  }
+
+  function normalizeFeature(f) {
+    if (!f) return {};
+    if (!Array.isArray(f)) return f;
+    // 旧形式: [upper hist(64), lower hist(64), 体格比]
+    if (f.length >= 129) return { upper: f.slice(0, 64), lower: f.slice(64, 128), silhouette: [f[128]] };
+    return { upper: f };
+  }
+
+  // 部位ごとの重み付き類似度。片方に無い部位は除いて重みを正規化する。
+  function similarity(fa, fb, weights) {
+    const a = normalizeFeature(fa), b = normalizeFeature(fb);
+    const w = weights || DEFAULT_WEIGHTS;
+    let sum = 0, wsum = 0;
+    for (const part of Object.keys(w)) {
+      if (!a[part] || !b[part] || !a[part].length || !b[part].length) continue;
+      const s = (part === 'silhouette' || part === 'pattern')
+        ? scalarSim(a[part], b[part]) : cosine(a[part], b[part]);
+      sum += w[part] * s; wsum += w[part];
+    }
+    return wsum ? sum / wsum : 0;
+  }
+
   function haversineM(p, q) {
     if (!p || !q || p.lat == null || q.lat == null) return null;
     const R = 6371000, rad = Math.PI / 180;
@@ -15,25 +55,36 @@
     const s = Math.sin(dLat / 2) ** 2 + Math.cos(p.lat * rad) * Math.cos(q.lat * rad) * Math.sin(dLon / 2) ** 2;
     return 2 * R * Math.asin(Math.sqrt(s));
   }
-  // 出現記録 sightings: [{id, time, place:{lat,lon,label}, feature:[...]}]
-  // 同じ人物らしい出現をクラスタ化し、別の場所の数を数える。
+
+  function pairKey(idA, idB) { return [String(idA), String(idB)].sort().join('|'); }
+
+  // 出現記録 sightings: [{id, time, place:{lat,lon,label}, feature, personId?}]
+  // personId（ユーザーが「同じ人」と確定した人物）が同じものは必ず同じクラスタ。
+  // personIdが異なるもの同士、rejectedPairs（「違う人」と確定した組）は決して合流しない。
   function clusterSightings(sightings, params) {
     const simThreshold = params.similarityThreshold;
     const placeRadiusM = params.placeRadiusM;
+    const rejected = new Set((params.rejectedPairs || []).map(p => pairKey(p[0], p[1])));
     const clusters = [];
     for (const s of sightings) {
       let best = null, bestSim = -1;
       for (const c of clusters) {
+        if (s.personId && c.personId && s.personId !== c.personId) continue;
+        if (c.members.some(m => rejected.has(pairKey(s.id, m.id)))) continue;
+        if (s.personId && s.personId === c.personId) { best = c; bestSim = 2; break; }
         for (const m of c.members) {
-          const sim = cosine(s.feature, m.feature);
+          const sim = similarity(s.feature, m.feature, params.weights);
           if (sim > bestSim) { bestSim = sim; best = c; }
         }
       }
-      if (best && bestSim >= simThreshold) best.members.push(s);
-      else clusters.push({ id: 'c' + (clusters.length + 1), members: [s], excluded: false });
+      if (best && bestSim >= simThreshold) {
+        best.members.push(s);
+        if (s.personId && !best.personId) best.personId = s.personId;
+      } else {
+        clusters.push({ id: 'c' + (clusters.length + 1), personId: s.personId || null, members: [s], excluded: false });
+      }
     }
     for (const c of clusters) {
-      // 別の場所の数：位置がplaceRadiusM以上離れるか、場所ラベルが違うものを別と数える
       const places = [];
       for (const m of c.members) {
         const known = places.some(p => {
@@ -49,7 +100,32 @@
     }
     return clusters;
   }
-  const api = { cosine, haversineM, clusterSightings };
+
+  // 新しい出現1件について、過去クラスタの中から候補を上位N件だけ返す。
+  // 近くないものは返さない。同じpersonId確定済み・「違う人」確定済み・除外中は候補にしない。
+  function findCandidates(sighting, clusters, params) {
+    const threshold = params.candidateThreshold != null ? params.candidateThreshold : params.similarityThreshold;
+    const max = params.candidateMax || 3;
+    const rejected = new Set((params.rejectedPairs || []).map(p => pairKey(p[0], p[1])));
+    const out = [];
+    for (const c of clusters) {
+      if (c.excluded) continue;
+      if (sighting.personId && c.personId === sighting.personId) continue;
+      if (sighting.personId && c.personId && sighting.personId !== c.personId) continue;
+      if (c.members.some(m => m.id === sighting.id)) continue;
+      if (c.members.some(m => rejected.has(pairKey(sighting.id, m.id)))) continue;
+      let bestSim = -1, bestMember = null;
+      for (const m of c.members) {
+        const sim = similarity(sighting.feature, m.feature, params.weights);
+        if (sim > bestSim) { bestSim = sim; bestMember = m; }
+      }
+      if (bestSim >= threshold) out.push({ cluster: c, member: bestMember, similarity: bestSim });
+    }
+    out.sort((x, y) => y.similarity - x.similarity);
+    return out.slice(0, max);
+  }
+
+  const api = { cosine, scalarSim, similarity, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.StalkerLogic = api;
 })(typeof window !== 'undefined' ? window : globalThis);

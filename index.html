@@ -7,13 +7,21 @@
 <style>
   body{font-family:-apple-system,sans-serif;margin:0;padding:12px;background:#f6f6f8;color:#222}
   h1{font-size:18px;margin:4px 0}
+  h2{font-size:16px;margin:16px 0 6px}
   video{width:100%;border-radius:12px;background:#000;aspect-ratio:3/4;object-fit:cover}
   button{font-size:16px;padding:12px 16px;border-radius:10px;border:1px solid #bbb;background:#fff;margin:4px 4px 4px 0}
   button.primary{background:#2b6cb0;color:#fff;border-color:#2b6cb0}
+  button.yes{background:#276749;color:#fff;border-color:#276749}
+  button.no{background:#fff;color:#c53030;border-color:#c53030}
   .row{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
   .card{background:#fff;border-radius:12px;padding:12px;margin:10px 0}
   .alert{border:2px solid #c53030;background:#fff5f5}
+  .candidate{border:2px solid #b7791f;background:#fffff0}
   .thumb{width:72px;height:96px;object-fit:cover;border-radius:8px;margin-right:8px}
+  .pair{display:flex;gap:10px;align-items:flex-start}
+  .pair figure{margin:0;text-align:center}
+  .pair img{width:38vw;max-width:170px;aspect-ratio:3/4;object-fit:cover;border-radius:10px}
+  .pair figcaption{font-size:13px;color:#555;margin-top:4px}
   .muted{color:#666;font-size:13px}
   input[type=number]{width:56px;font-size:16px;padding:6px}
   input[type=text]{font-size:16px;padding:8px;border-radius:8px;border:1px solid #bbb}
@@ -21,7 +29,7 @@
 </head>
 <body>
 <h1>ストーカー検出アプリ 試作 <span class="muted" id="buildId"></span></h1>
-<p class="muted">写真と記録はこの端末の中だけに保存されます。顔認識テンプレートは作らず、服装の色と体格の特徴で照合します。</p>
+<p class="muted">写真と記録はこの端末の中だけに保存されます。顔の特徴データは作らず、服装・体格・シルエットで候補を出し、同じ人かどうかはあなたが確認します。</p>
 <video id="cam" autoplay playsinline muted></video>
 <div class="row">
   <button class="primary" id="startBtn">カメラ開始</button>
@@ -33,20 +41,33 @@
   <label>場所の名前 <input type="text" id="placeLabel" placeholder="例：駅前"></label>
 </div>
 <div class="card">
+  <h2 style="margin-top:0">写真を取り込む</h2>
+  <p class="muted">既存の写真から人物を切り抜いて記録に加えます。名前やメモを付けておくと、後で見分けやすくなります。</p>
+  <div class="row">
+    <label>名前 <input type="text" id="importName" placeholder="例：気になる人"></label>
+    <label>メモ <input type="text" id="importMemo" placeholder="例：黒い鞄"></label>
+  </div>
+  <div class="row">
+    <input type="file" id="importFile" accept="image/*" multiple>
+  </div>
+</div>
+<div class="card">
   <div class="row">
     <label>別の場所で <input type="number" id="alertCount" min="2" max="10"> 回見たら知らせる</label>
     <label>自動撮影の間隔 <input type="number" id="intervalSec" min="2" max="60"> 秒</label>
   </div>
   <p class="muted" id="status">カメラ未開始</p>
 </div>
-<h2 style="font-size:16px">注意人物の候補</h2>
+<h2>確認してほしい候補</h2>
+<div id="candidates"></div>
+<h2>注意人物の候補</h2>
 <div id="clusters"></div>
-<h2 style="font-size:16px">撮影記録</h2>
+<h2>撮影記録</h2>
 <div id="records"></div>
 <button id="clearBtn">記録をすべて消す</button>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213a","similarityThreshold":0.82,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"personScoreMin":0.5}
+{"buildId":"TEST 2026-1213b","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
@@ -60,26 +81,37 @@ $('intervalSec').value = params.autoIntervalSec;
 
 let stream = null, facing = 'environment', autoTimer = null, model = null;
 let sightings = JSON.parse(localStorage.getItem('sd_sightings') || '[]');
-let excludedKeys = JSON.parse(localStorage.getItem('sd_excluded') || '[]');
+let persons = JSON.parse(localStorage.getItem('sd_persons') || '{}'); // id -> {name, memo, excluded}
+let rejectedPairs = JSON.parse(localStorage.getItem('sd_rejected') || '[]');
+let pendingCandidates = []; // {sightingId, memberId, clusterPersonId, similarity}
 let alertedKeys = new Set(JSON.parse(localStorage.getItem('sd_alerted') || '[]'));
 
 function save() {
   localStorage.setItem('sd_sightings', JSON.stringify(sightings));
-  localStorage.setItem('sd_excluded', JSON.stringify(excludedKeys));
+  localStorage.setItem('sd_persons', JSON.stringify(persons));
+  localStorage.setItem('sd_rejected', JSON.stringify(rejectedPairs));
   localStorage.setItem('sd_alerted', JSON.stringify([...alertedKeys]));
 }
 function setStatus(t) { $('status').textContent = t; }
+function currentParams() {
+  return { ...params, alertPlaceCount: Math.max(2, +$('alertCount').value || params.alertPlaceCount), rejectedPairs };
+}
+function personOf(c) { return c.personId ? (persons[c.personId] || {}) : {}; }
 
-async function startCamera() {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
-  $('cam').srcObject = stream;
-  setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）');
+async function ensureModel() {
   if (!model && window.cocoSsd) {
     setStatus('人物検出モデルを読み込み中…');
     try { model = await cocoSsd.load(); setStatus('準備完了'); }
     catch (e) { setStatus('モデル読込失敗：画面全体の特徴で記録します'); }
   }
+  return model;
+}
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+  $('cam').srcObject = stream;
+  setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）');
+  ensureModel();
 }
 $('startBtn').onclick = () => startCamera().catch(e => setStatus('カメラを開始できません：' + e.message));
 $('flipBtn').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera().catch(e => setStatus(e.message)); };
@@ -91,7 +123,11 @@ $('autoBtn').onclick = () => {
   }
 };
 $('shotBtn').onclick = capture;
-$('clearBtn').onclick = () => { if (confirm('記録をすべて消しますか')) { sightings = []; excludedKeys = []; alertedKeys.clear(); save(); render(); } };
+$('clearBtn').onclick = () => {
+  if (confirm('記録をすべて消しますか')) {
+    sightings = []; persons = {}; rejectedPairs = []; pendingCandidates = []; alertedKeys.clear(); save(); render();
+  }
+};
 $('alertCount').onchange = render;
 
 function getPlace() {
@@ -104,25 +140,105 @@ function getPlace() {
   });
 }
 
-// 人物領域の上半身・下半身の色ヒストグラム＋体格比を特徴にする
+// ---- 特徴抽出（服装・体格・シルエットのみ。顔の特徴データは作らない） ----
+function regionHist(ctx, x, y, w, h, bins) {
+  bins = bins || 4;
+  const hist = new Array(bins * bins * bins).fill(0);
+  x = Math.max(0, Math.floor(x)); y = Math.max(0, Math.floor(y));
+  w = Math.max(1, Math.floor(w)); h = Math.max(1, Math.floor(h));
+  const img = ctx.getImageData(x, y, w, h).data;
+  let n = 0;
+  for (let i = 0; i < img.length; i += 16) {
+    const r = Math.min(bins - 1, img[i] * bins / 256 | 0);
+    const g = Math.min(bins - 1, img[i + 1] * bins / 256 | 0);
+    const b = Math.min(bins - 1, img[i + 2] * bins / 256 | 0);
+    hist[(r * bins + g) * bins + b]++; n++;
+  }
+  return hist.map(v => n ? v / n : 0);
+}
+// 模様の有無：領域内の色のばらつき（単色なら低く、柄物なら高い）
+function patternScore(ctx, x, y, w, h) {
+  x = Math.max(0, Math.floor(x)); y = Math.max(0, Math.floor(y));
+  w = Math.max(1, Math.floor(w)); h = Math.max(1, Math.floor(h));
+  const img = ctx.getImageData(x, y, w, h).data;
+  let n = 0, sum = 0, sum2 = 0;
+  for (let i = 0; i < img.length; i += 16) {
+    const lum = (img[i] + img[i + 1] + img[i + 2]) / 765;
+    sum += lum; sum2 += lum * lum; n++;
+  }
+  if (!n) return 0;
+  const mean = sum / n, varr = Math.max(0, sum2 / n - mean * mean);
+  return Math.min(1, Math.sqrt(varr) * 3);
+}
+// シルエット：背景（四隅の平均色）と違う画素の横幅を高さ帯ごとに測る
+function silhouetteProfile(canvas, x, y, w, h) {
+  const ctx = canvas.getContext('2d');
+  const corners = [[2, 2], [canvas.width - 3, 2], [2, canvas.height - 3], [canvas.width - 3, canvas.height - 3]]
+    .map(([cx, cy]) => ctx.getImageData(Math.max(0, cx), Math.max(0, cy), 1, 1).data);
+  const bg = [0, 1, 2].map(i => corners.reduce((a, c) => a + c[i], 0) / corners.length);
+  const bands = [[0.05, 0.18], [0.18, 0.35], [0.35, 0.55], [0.55, 0.80], [0.80, 1.0]];
+  const profile = bands.map(([f0, f1]) => {
+    const y0 = Math.floor(y + h * f0), hh = Math.max(1, Math.floor(h * (f1 - f0)));
+    const img = ctx.getImageData(Math.max(0, Math.floor(x)), y0, Math.max(1, Math.floor(w)), hh).data;
+    const rowW = Math.max(1, Math.floor(w));
+    let minX = rowW, maxX = -1;
+    for (let row = 0; row < hh; row += 2) {
+      for (let col = 0; col < rowW; col += 2) {
+        const i = (row * rowW + col) * 4;
+        const d = Math.abs(img[i] - bg[0]) + Math.abs(img[i + 1] - bg[1]) + Math.abs(img[i + 2] - bg[2]);
+        if (d > 90) { if (col < minX) minX = col; if (col > maxX) maxX = col; }
+      }
+    }
+    return maxX < 0 ? 0.5 : Math.min(1, (maxX - minX) / rowW);
+  });
+  profile.push(Math.min(1, w / Math.max(1, h))); // 体格比（幅/高さ）
+  return profile;
+}
 function featureFromRegion(canvas, x, y, w, h) {
   const ctx = canvas.getContext('2d');
-  const bins = 4, feat = [];
-  for (const half of [0, 1]) {
-    const hist = new Array(bins * bins * bins).fill(0);
-    const y0 = Math.floor(y + h * half / 2), hh = Math.max(1, Math.floor(h / 2));
-    const img = ctx.getImageData(Math.floor(x), y0, Math.max(1, Math.floor(w)), hh).data;
-    let n = 0;
-    for (let i = 0; i < img.length; i += 16) {
-      const r = Math.min(bins - 1, img[i] * bins / 256 | 0);
-      const g = Math.min(bins - 1, img[i + 1] * bins / 256 | 0);
-      const b = Math.min(bins - 1, img[i + 2] * bins / 256 | 0);
-      hist[(r * bins + g) * bins + b]++; n++;
-    }
-    for (const v of hist) feat.push(n ? v / n : 0);
+  const cx = x + w * 0.25, cw = w * 0.5; // 中央寄りで背景の影響を減らす
+  return {
+    hair: regionHist(ctx, cx, y, cw, h * 0.15),                    // 髪・帽子まわり
+    upper: regionHist(ctx, cx, y + h * 0.15, cw, h * 0.40),       // 上半身
+    lower: regionHist(ctx, cx, y + h * 0.55, cw, h * 0.30),       // 下半身
+    shoes: regionHist(ctx, cx, y + h * 0.85, cw, h * 0.15),       // 靴まわり
+    accessory: regionHist(ctx, x, y + h * 0.20, w * 0.22, h * 0.45)
+      .map((v, i) => (v + regionHist(ctx, x + w * 0.78, y + h * 0.20, w * 0.22, h * 0.45)[i]) / 2), // 両脇（鞄など）
+    silhouette: silhouetteProfile(canvas, x, y, w, h),
+    pattern: [patternScore(ctx, cx, y + h * 0.15, cw, h * 0.40),
+              patternScore(ctx, cx, y + h * 0.55, cw, h * 0.30)],
+  };
+}
+function cropThumb(canvas, x, y, w, h) {
+  const c = document.createElement('canvas');
+  c.width = 144; c.height = 192;
+  c.getContext('2d').drawImage(canvas, x, y, w, h, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.6);
+}
+
+async function detectBoxes(canvas) {
+  await ensureModel();
+  if (model) {
+    const preds = await model.detect(canvas);
+    const boxes = preds.filter(p => p.class === 'person' && p.score >= params.personScoreMin).map(p => p.bbox);
+    if (boxes.length) return boxes;
   }
-  feat.push(Math.min(1, w / Math.max(1, h))); // 体格比
-  return feat;
+  return [[canvas.width * 0.25, canvas.height * 0.1, canvas.width * 0.5, canvas.height * 0.8]];
+}
+
+// 新しい出現について候補を出し、確認キューに積む（近いものだけ・上位数件）
+function queueCandidates(newSightings) {
+  const p = currentParams();
+  const clusters = StalkerLogic.clusterSightings(sightings, p);
+  for (const c of clusters) c.excluded = !!personOf(c).excluded;
+  for (const s of newSightings) {
+    for (const cand of StalkerLogic.findCandidates(s, clusters, p)) {
+      pendingCandidates.push({
+        sightingId: s.id, memberId: cand.member.id,
+        clusterPersonId: cand.cluster.personId, similarity: cand.similarity,
+      });
+    }
+  }
 }
 
 async function capture() {
@@ -134,45 +250,139 @@ async function capture() {
   canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
   const place = await getPlace();
   const time = new Date().toISOString();
-  let boxes = [];
-  if (model) {
-    const preds = await model.detect(canvas);
-    boxes = preds.filter(p => p.class === 'person' && p.score >= params.personScoreMin).map(p => p.bbox);
-  }
-  if (!boxes.length) boxes = [[canvas.width * 0.25, canvas.height * 0.1, canvas.width * 0.5, canvas.height * 0.8]];
-  const thumb = canvas.toDataURL('image/jpeg', 0.55);
-  for (const [x, y, w, h] of boxes) {
-    sightings.push({ id: Date.now() + Math.random(), time, place, feature: featureFromRegion(canvas, x, y, w, h), thumb });
-  }
+  const boxes = await detectBoxes(canvas);
+  const added = boxes.map(([x, y, w, h]) => ({
+    id: Date.now() + Math.random(), time, place, source: 'camera',
+    feature: featureFromRegion(canvas, x, y, w, h), thumb: cropThumb(canvas, x, y, w, h),
+  }));
+  sightings.push(...added);
   save();
-  setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() + '）');
+  queueCandidates(added);
+  setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() + '）' +
+    (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
   render();
 }
 
-function clusterKey(c) { return c.members.map(m => m.id).sort().join(','); }
+// ---- 写真取り込み ----
+$('importFile').onchange = async (ev) => {
+  const files = [...ev.target.files];
+  if (!files.length) return;
+  const name = $('importName').value.trim(), memo = $('importMemo').value.trim();
+  const label = $('placeLabel').value.trim();
+  let personId = null;
+  if (name || memo) {
+    personId = 'p' + Date.now();
+    persons[personId] = { name: name || '名前なし', memo, excluded: false };
+  }
+  const added = [];
+  for (const file of files) {
+    const img = await createImageBitmap(file).catch(() => null);
+    if (!img) continue;
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 720 / img.width);
+    canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const time = new Date(file.lastModified || Date.now()).toISOString();
+    const boxes = await detectBoxes(canvas);
+    for (const [x, y, w, h] of boxes) {
+      added.push({
+        id: Date.now() + Math.random(), time, place: { label }, source: 'import',
+        personId: personId || undefined,
+        feature: featureFromRegion(canvas, x, y, w, h), thumb: cropThumb(canvas, x, y, w, h),
+      });
+    }
+  }
+  sightings.push(...added);
+  save();
+  queueCandidates(added.filter(s => !s.personId));
+  setStatus('写真から' + added.length + '人を記録しました' +
+    (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
+  ev.target.value = '';
+  render();
+};
+
+// ---- 候補の確認（同じ人／違う人） ----
+function decideCandidate(idx, same) {
+  const cand = pendingCandidates[idx];
+  if (!cand) return;
+  const s = sightings.find(x => x.id === cand.sightingId);
+  const m = sightings.find(x => x.id === cand.memberId);
+  if (same && s && m) {
+    let pid = cand.clusterPersonId || m.personId || s.personId;
+    if (!pid) { pid = 'p' + Date.now(); persons[pid] = { name: '', memo: '', excluded: false }; }
+    s.personId = pid; m.personId = pid;
+    // そのクラスタの全員を同じ人物として確定する
+    const clusters = StalkerLogic.clusterSightings(sightings, currentParams());
+    const cl = clusters.find(c => c.members.some(x => x.id === m.id));
+    if (cl) for (const member of cl.members) member.personId = pid;
+    pendingCandidates = pendingCandidates.filter(c => c.sightingId !== cand.sightingId);
+  } else if (!same) {
+    rejectedPairs.push([cand.sightingId, cand.memberId]);
+    pendingCandidates.splice(idx, 1);
+  }
+  save(); render();
+}
+
+function clusterKey(c) { return c.personId || c.members.map(m => m.id).sort().join(','); }
+function placeText(m) {
+  return (m.place && m.place.label) || (m.place && m.place.lat ? m.place.lat.toFixed(4) + ',' + m.place.lon.toFixed(4) : '場所不明');
+}
 
 function render() {
-  const p = { ...params, alertPlaceCount: Math.max(2, +$('alertCount').value || params.alertPlaceCount) };
-  const clusters = StalkerLogic.clusterSightings(sightings, p);
-  for (const c of clusters) c.excluded = excludedKeys.includes(clusterKey(c));
-  for (const c of clusters) c.isAlert = !c.excluded && c.distinctPlaces >= p.alertPlaceCount;
+  // 候補確認カード
+  const candDiv = $('candidates');
+  candDiv.innerHTML = pendingCandidates.length ? '' : '<p class="muted">確認待ちの候補はありません</p>';
+  pendingCandidates.forEach((cand, idx) => {
+    const s = sightings.find(x => x.id === cand.sightingId);
+    const m = sightings.find(x => x.id === cand.memberId);
+    if (!s || !m) return;
+    const div = document.createElement('div');
+    div.className = 'card candidate';
+    div.innerHTML = '<b>この2人は同じ人ですか？</b> <span class="muted">近さ ' +
+      Math.round(cand.similarity * 100) + '%</span>' +
+      '<div class="pair">' +
+      '<figure><img src="' + (s.thumb || '') + '"><figcaption>今回<br>' + new Date(s.time).toLocaleString() + '<br>' + placeText(s) + '</figcaption></figure>' +
+      '<figure><img src="' + (m.thumb || '') + '"><figcaption>過去の記録<br>' + new Date(m.time).toLocaleString() + '<br>' + placeText(m) + '</figcaption></figure>' +
+      '</div>';
+    const yes = document.createElement('button'); yes.className = 'yes'; yes.textContent = '同じ人';
+    yes.onclick = () => decideCandidate(idx, true);
+    const no = document.createElement('button'); no.className = 'no'; no.textContent = '違う人';
+    no.onclick = () => decideCandidate(idx, false);
+    const later = document.createElement('button'); later.textContent = 'あとで';
+    later.onclick = () => { pendingCandidates.splice(idx, 1); render(); };
+    div.append(yes, no, later);
+    candDiv.appendChild(div);
+  });
 
+  // クラスタ（人物候補）一覧
+  const p = currentParams();
+  const clusters = StalkerLogic.clusterSightings(sightings, p);
+  for (const c of clusters) {
+    c.excluded = !!personOf(c).excluded;
+    c.isAlert = !c.excluded && c.distinctPlaces >= p.alertPlaceCount;
+  }
   $('clusters').innerHTML = clusters.length ? '' : '<p class="muted">まだ記録がありません</p>';
   for (const c of clusters) {
+    const person = personOf(c);
     const div = document.createElement('div');
     div.className = 'card' + (c.isAlert ? ' alert' : '');
     const first = c.members[0];
     div.innerHTML = '<div class="row"><img class="thumb" src="' + (first.thumb || '') + '">' +
-      '<div>' + (c.isAlert ? '<b>注意：別の場所で' + c.distinctPlaces + '回現れています</b><br>' : '') +
+      '<div>' + (person.name ? '<b>' + person.name + '</b>' + (person.memo ? '（' + person.memo + '）' : '') + '<br>' : '') +
+      (c.isAlert ? '<b>注意：別の場所で' + c.distinctPlaces + '回現れています</b><br>' : '') +
       '出現 ' + c.sightingCount + '回／別の場所 ' + c.distinctPlaces + 'か所' +
       (c.excluded ? '<br>知り合いとして除外中' : '') + '<br>' +
-      c.members.map(m => new Date(m.time).toLocaleString() + ' ' + ((m.place && m.place.label) || (m.place && m.place.lat ? m.place.lat.toFixed(4) + ',' + m.place.lon.toFixed(4) : '場所不明'))).join('<br>') +
+      c.members.map(m => new Date(m.time).toLocaleString() + ' ' + placeText(m) + (m.source === 'import' ? '（取り込み）' : '')).join('<br>') +
       '</div></div>';
     const btn = document.createElement('button');
     btn.textContent = c.excluded ? '除外を解除' : '知り合いとして除外';
     btn.onclick = () => {
-      const k = clusterKey(c);
-      excludedKeys = c.excluded ? excludedKeys.filter(x => x !== k) : [...excludedKeys, k];
+      let pid = c.personId;
+      if (!pid) {
+        pid = 'p' + Date.now(); persons[pid] = { name: '', memo: '', excluded: false };
+        for (const m of c.members) m.personId = pid;
+      }
+      persons[pid].excluded = !persons[pid].excluded;
       save(); render();
     };
     div.appendChild(btn);
@@ -189,8 +399,9 @@ function render() {
   }
   $('records').innerHTML = sightings.slice().reverse().map(m =>
     '<div class="card"><div class="row"><img class="thumb" src="' + (m.thumb || '') + '"><div>' +
-    new Date(m.time).toLocaleString() + '<br>' + ((m.place && m.place.label) || '場所名なし') +
-    (m.place && m.place.lat ? '<br>' + m.place.lat.toFixed(5) + ', ' + m.place.lon.toFixed(5) : '') +
+    new Date(m.time).toLocaleString() + '<br>' + placeText(m) +
+    (m.source === 'import' ? '<br>写真から取り込み' : '') +
+    (m.personId && persons[m.personId] && persons[m.personId].name ? '<br>' + persons[m.personId].name : '') +
     '</div></div></div>').join('') || '<p class="muted">まだ記録がありません</p>';
 }
 render();
