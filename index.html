@@ -40,6 +40,7 @@
   <button id="flipBtn">前後切替</button>
   <button id="shotBtn">今すぐ撮影</button>
   <button id="autoBtn">自動撮影：OFF</button>
+  <button id="stopBtn">カメラ停止</button>
 </div>
 <div id="statusBar">「カメラ開始」を押してください</div>
 <div class="row">
@@ -60,6 +61,7 @@
   <div class="row">
     <label>別の場所で <input type="number" id="alertCount" min="2" max="10"> 回見たら知らせる</label>
     <label>自動撮影の間隔 <input type="number" id="intervalSec" min="2" max="60"> 秒</label>
+    <label>記録の保存期間 <input type="number" id="keepDays" min="0" max="365"> 日（0＝無期限）</label>
   </div>
   <p class="muted" id="status" style="display:none"></p>
 </div>
@@ -69,10 +71,15 @@
 <div id="clusters"></div>
 <h2>撮影記録</h2>
 <div id="records"></div>
-<button id="clearBtn">記録をすべて消す</button>
+<div class="row">
+  <button id="notifyBtn">通知を有効にする</button>
+  <button id="exportBtn">記録を書き出す（相談用）</button>
+  <button id="clearBtn">記録をすべて消す</button>
+</div>
+<p class="muted">通知は「記録を確認してください」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213c","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213d","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script>
@@ -90,14 +97,46 @@ function safeParse(key, fallback) {
 let sightings = safeParse('sd_sightings', []);
 let persons = safeParse('sd_persons', {}); // id -> {name, memo, excluded}
 let rejectedPairs = safeParse('sd_rejected', []);
-let pendingCandidates = []; // {sightingId, memberId, clusterPersonId, similarity}
+let pendingCandidates = safeParse('sd_pending', []); // {sightingId, memberId, clusterPersonId, similarity}
+const settings = safeParse('sd_settings', {});
+if (settings.alertCount) $('alertCount').value = settings.alertCount;
+if (settings.intervalSec) $('intervalSec').value = settings.intervalSec;
+$('keepDays').value = settings.keepDays != null ? settings.keepDays : params.keepDays;
+if (settings.placeLabel) $('placeLabel').value = settings.placeLabel;
+function saveSettings() {
+  try { localStorage.setItem('sd_settings', JSON.stringify({
+    alertCount: +$('alertCount').value, intervalSec: +$('intervalSec').value,
+    keepDays: +$('keepDays').value, placeLabel: $('placeLabel').value.trim() })); } catch (e) {}
+}
 let alertedKeys = new Set(safeParse('sd_alerted', []));
+// 保存期間を過ぎた未確定記録を起動時に整理する
+if (window.StalkerLogic) {
+  const keep = settings.keepDays != null ? settings.keepDays : params.keepDays;
+  const before = sightings.length;
+  sightings = StalkerLogic.pruneOldSightings(sightings, keep, Date.now());
+  if (sightings.length !== before) save();
+}
 
 function save() {
-  localStorage.setItem('sd_sightings', JSON.stringify(sightings));
-  localStorage.setItem('sd_persons', JSON.stringify(persons));
-  localStorage.setItem('sd_rejected', JSON.stringify(rejectedPairs));
-  localStorage.setItem('sd_alerted', JSON.stringify([...alertedKeys]));
+  const write = () => {
+    localStorage.setItem('sd_sightings', JSON.stringify(sightings));
+    localStorage.setItem('sd_persons', JSON.stringify(persons));
+    localStorage.setItem('sd_rejected', JSON.stringify(rejectedPairs));
+    localStorage.setItem('sd_alerted', JSON.stringify([...alertedKeys]));
+    localStorage.setItem('sd_pending', JSON.stringify(pendingCandidates));
+  };
+  try { write(); return true; }
+  catch (e) {
+    // 容量不足：古い記録の写真（サムネイル）から落として再試行する
+    let dropped = 0;
+    for (const m of sightings) {
+      if (m.thumb) { delete m.thumb; dropped++; }
+      try { write(); setStatus('保存容量が不足したため、古い写真' + dropped + '枚を落として記録を保存しました', true); return true; }
+      catch (e2) { /* 続ける */ }
+    }
+    setStatus('記録を保存できません（端末の保存容量不足）。「記録を書き出す」で退避してから古い記録を消してください', true);
+    return false;
+  }
 }
 function setStatus(t, isError) {
   const bar = $('statusBar');
@@ -174,7 +213,11 @@ $('flipBtn').onclick = () => {
 $('autoBtn').onclick = () => {
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; $('autoBtn').textContent = '自動撮影：OFF'; }
   else {
-    autoTimer = setInterval(capture, Math.max(2, +$('intervalSec').value || params.autoIntervalSec) * 1000);
+    autoTimer = setInterval(() => {
+      if (document.hidden) return; // 画面が見えていない間は撮らない
+      if (!stream) { setStatus('自動撮影中ですがカメラが止まっています。「カメラ開始」を押してください', true); return; }
+      capture();
+    }, Math.max(2, +$('intervalSec').value || params.autoIntervalSec) * 1000);
     $('autoBtn').textContent = '自動撮影：ON';
   }
 };
@@ -184,7 +227,41 @@ $('clearBtn').onclick = () => {
     sightings = []; persons = {}; rejectedPairs = []; pendingCandidates = []; alertedKeys.clear(); save(); render();
   }
 };
-$('alertCount').onchange = render;
+$('alertCount').onchange = () => { saveSettings(); render(); };
+$('intervalSec').onchange = saveSettings;
+$('placeLabel').onchange = saveSettings;
+$('keepDays').onchange = () => {
+  saveSettings();
+  const before = sightings.length;
+  sightings = StalkerLogic.pruneOldSightings(sightings, +$('keepDays').value, Date.now());
+  if (sightings.length !== before) { save(); setStatus('保存期間を過ぎた記録' + (before - sightings.length) + '件を消しました'); }
+  render();
+};
+$('stopBtn').onclick = () => {
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; $('autoBtn').textContent = '自動撮影：OFF'; }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $('cam').srcObject = null;
+  setStatus('カメラを止めました。再開は「カメラ開始」を押してください');
+};
+$('notifyBtn').onclick = async () => {
+  if (!window.Notification) { setStatus('このブラウザでは通知を使えません。アプリ内表示でお知らせします', true); return; }
+  const r = await Notification.requestPermission().catch(() => 'denied');
+  setStatus(r === 'granted' ? '通知を有効にしました（控えめな文面だけ送ります）'
+    : '通知は許可されませんでした。アプリ内表示でお知らせします', r !== 'granted');
+};
+$('exportBtn').onclick = () => {
+  const p = currentParams();
+  const clusters = StalkerLogic.clusterSightings(sightings, p);
+  for (const c of clusters) c.excluded = !!personOf(c).excluded;
+  const text = StalkerLogic.buildExportText(clusters, persons, new Date().toLocaleString());
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'kiroku-' + new Date().toISOString().slice(0, 10) + '.txt';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  setStatus('記録を書き出しました（日時と場所の一覧、写真は含みません）');
+};
 
 function getPlace() {
   return new Promise(resolve => {
@@ -287,6 +364,7 @@ async function detectBoxes(canvas) {
 
 // 新しい出現について候補を出し、確認キューに積む（近いものだけ・上位数件）
 function queueCandidates(newSightings) {
+  // 候補は保存され、再読み込みしても確認待ちが残る
   const p = currentParams();
   const clusters = StalkerLogic.clusterSightings(sightings, p);
   for (const c of clusters) c.excluded = !!personOf(c).excluded;
@@ -300,7 +378,11 @@ function queueCandidates(newSightings) {
   }
 }
 
+let capturing = false;
 async function capture() {
+  if (capturing) return;
+  capturing = true;
+  $('shotBtn').disabled = true;
   const video = $('cam');
   try {
   if (!stream || !video.videoWidth) {
@@ -324,11 +406,16 @@ async function capture() {
   sightings.push(...added);
   save();
   queueCandidates(added);
+  save();
   setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() + '）' +
+    (model ? '' : '／人物検出の準備ができていないため中央を記録しています') +
     (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
   render();
   } catch (e) {
     setStatus('撮影に失敗しました（' + e.name + '）：' + e.message, true);
+  } finally {
+    capturing = false;
+    $('shotBtn').disabled = false;
   }
 }
 
@@ -375,6 +462,7 @@ $('importFile').onchange = async (ev) => {
   sightings.push(...added);
   save();
   queueCandidates(added.filter(s => !s.personId));
+  save();
   setStatus('写真から' + added.length + '人を記録しました' +
     (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
   ev.target.value = '';
@@ -404,6 +492,7 @@ function decideCandidate(idx, same) {
 }
 
 function clusterKey(c) { return c.personId || c.members.map(m => m.id).sort().join(','); }
+const esc = s => window.StalkerLogic ? StalkerLogic.escapeHtml(s) : String(s);
 function placeText(m) {
   return (m.place && m.place.label) || (m.place && m.place.lat ? m.place.lat.toFixed(4) + ',' + m.place.lon.toFixed(4) : '場所不明');
 }
@@ -419,18 +508,21 @@ function render() {
     if (!s || !m) return;
     const div = document.createElement('div');
     div.className = 'card candidate';
+    const partText = StalkerLogic.partSimilarities(s.feature, m.feature, params.weights)
+      .map(x => x.label + ' ' + Math.round(x.similarity * 100) + '%').join('／');
     div.innerHTML = '<b>この2人は同じ人ですか？</b> <span class="muted">近さ ' +
       Math.round(cand.similarity * 100) + '%</span>' +
+      '<div class="muted">部位別の近さ：' + partText + '</div>' +
       '<div class="pair">' +
-      '<figure><img src="' + (s.thumb || '') + '"><figcaption>今回<br>' + new Date(s.time).toLocaleString() + '<br>' + placeText(s) + '</figcaption></figure>' +
-      '<figure><img src="' + (m.thumb || '') + '"><figcaption>過去の記録<br>' + new Date(m.time).toLocaleString() + '<br>' + placeText(m) + '</figcaption></figure>' +
+      '<figure><img src="' + (s.thumb || '') + '"><figcaption>今回<br>' + new Date(s.time).toLocaleString() + '<br>' + esc(placeText(s)) + '</figcaption></figure>' +
+      '<figure><img src="' + (m.thumb || '') + '"><figcaption>過去の記録<br>' + new Date(m.time).toLocaleString() + '<br>' + esc(placeText(m)) + '</figcaption></figure>' +
       '</div>';
     const yes = document.createElement('button'); yes.className = 'yes'; yes.textContent = '同じ人';
     yes.onclick = () => decideCandidate(idx, true);
     const no = document.createElement('button'); no.className = 'no'; no.textContent = '違う人';
     no.onclick = () => decideCandidate(idx, false);
     const later = document.createElement('button'); later.textContent = 'あとで';
-    later.onclick = () => { pendingCandidates.splice(idx, 1); render(); };
+    later.onclick = () => { pendingCandidates.splice(idx, 1); save(); render(); };
     div.append(yes, no, later);
     candDiv.appendChild(div);
   });
@@ -449,11 +541,11 @@ function render() {
     div.className = 'card' + (c.isAlert ? ' alert' : '');
     const first = c.members[0];
     div.innerHTML = '<div class="row"><img class="thumb" src="' + (first.thumb || '') + '">' +
-      '<div>' + (person.name ? '<b>' + person.name + '</b>' + (person.memo ? '（' + person.memo + '）' : '') + '<br>' : '') +
+      '<div>' + (person.name ? '<b>' + esc(person.name) + '</b>' + (person.memo ? '（' + esc(person.memo) + '）' : '') + '<br>' : '') +
       (c.isAlert ? '<b>注意：別の場所で' + c.distinctPlaces + '回現れています</b><br>' : '') +
       '出現 ' + c.sightingCount + '回／別の場所 ' + c.distinctPlaces + 'か所' +
       (c.excluded ? '<br>知り合いとして除外中' : '') + '<br>' +
-      c.members.map(m => new Date(m.time).toLocaleString() + ' ' + placeText(m) + (m.source === 'import' ? '（取り込み）' : '')).join('<br>') +
+      c.members.map(m => new Date(m.time).toLocaleString() + ' ' + esc(placeText(m)) + (m.source === 'import' ? '（取り込み）' : '')).join('<br>') +
       '</div></div>';
     const btn = document.createElement('button');
     btn.textContent = c.excluded ? '除外を解除' : '知り合いとして除外';
@@ -473,16 +565,15 @@ function render() {
       alertedKeys.add(clusterKey(c)); save();
       if (window.Notification && Notification.permission === 'granted') {
         new Notification('記録を確認してください', { body: '気になる記録があります。アプリを開いて確認してください。' });
-      } else if (window.Notification && Notification.permission === 'default') {
-        Notification.requestPermission();
       }
+      // 許可の依頼は「通知を有効にする」ボタン（ユーザー操作）からだけ行う
     }
   }
   $('records').innerHTML = sightings.slice().reverse().map(m =>
     '<div class="card"><div class="row"><img class="thumb" src="' + (m.thumb || '') + '"><div>' +
-    new Date(m.time).toLocaleString() + '<br>' + placeText(m) +
+    new Date(m.time).toLocaleString() + '<br>' + esc(placeText(m)) +
     (m.source === 'import' ? '<br>写真から取り込み' : '') +
-    (m.personId && persons[m.personId] && persons[m.personId].name ? '<br>' + persons[m.personId].name : '') +
+    (m.personId && persons[m.personId] && persons[m.personId].name ? '<br>' + esc(persons[m.personId].name) : '') +
     '</div></div></div>').join('') || '<p class="muted">まだ記録がありません</p>';
 }
 render();

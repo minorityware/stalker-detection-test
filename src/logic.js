@@ -125,7 +125,52 @@
     return out.slice(0, max);
   }
 
-  const api = { cosine, scalarSim, similarity, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS };
+  // 部位ごとの近さ（候補確認画面で「どこが似ているか」を示すため）
+  const PART_LABELS = { hair: '髪・帽子', upper: '上半身', lower: '下半身', shoes: '靴', accessory: '鞄など', silhouette: '体格', pattern: '模様' };
+  function partSimilarities(fa, fb, weights) {
+    const a = normalizeFeature(fa), b = normalizeFeature(fb);
+    const w = weights || DEFAULT_WEIGHTS;
+    const out = [];
+    for (const part of Object.keys(w)) {
+      if (!a[part] || !b[part] || !a[part].length || !b[part].length) continue;
+      const s = (part === 'silhouette' || part === 'pattern')
+        ? scalarSim(a[part], b[part]) : cosine(a[part], b[part]);
+      out.push({ part, label: PART_LABELS[part] || part, similarity: s });
+    }
+    return out;
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // 保存期間を過ぎた記録を除く（keepDays<=0 は無期限）。確定人物の記録は残す。
+  function pruneOldSightings(sightings, keepDays, nowMs) {
+    if (!keepDays || keepDays <= 0) return sightings.slice();
+    const limit = (nowMs || Date.now()) - keepDays * 86400000;
+    return sightings.filter(s => s.personId || !(Date.parse(s.time) < limit));
+  }
+
+  // 相談用エクスポート（テキスト）。写真そのものは含めない。
+  function buildExportText(clusters, persons, generatedAt) {
+    const lines = ['記録のまとめ（' + generatedAt + ' 作成）', '※服装・体格の記録です。同じ人かどうかの確定は本人の確認によります。', ''];
+    clusters.forEach((c, i) => {
+      const p = (c.personId && persons[c.personId]) || {};
+      lines.push('■ 人物' + (i + 1) + (p.name ? '：' + p.name : '') + (p.memo ? '（' + p.memo + '）' : '') +
+        (c.excluded ? '［知り合いとして除外中］' : ''));
+      lines.push('  出現 ' + c.sightingCount + '回／別の場所 ' + c.distinctPlaces + 'か所');
+      for (const m of c.members) {
+        const place = (m.place && m.place.label) ||
+          (m.place && m.place.lat != null ? m.place.lat.toFixed(5) + ',' + m.place.lon.toFixed(5) : '場所不明');
+        lines.push('  - ' + m.time + ' ' + place + (m.source === 'import' ? '（写真から取り込み）' : ''));
+      }
+      lines.push('');
+    });
+    return lines.join('\n');
+  }
+
+  const api = { cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.StalkerLogic = api;
 })(typeof window !== 'undefined' ? window : globalThis);
