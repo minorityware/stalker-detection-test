@@ -4,7 +4,7 @@
 //                     accessory:[...], silhouette:[...], pattern:[...] }
 // 旧形式（数値配列）も受け付ける：前半=上半身、後半=下半身、末尾=体格比。
 (function (root) {
-  const VERSION = 'TEST 2026-1213k'; // index.htmlのbuildIdと必ず一致させる（テストで照合）
+  const VERSION = 'TEST 2026-1213l'; // index.htmlのbuildIdと必ず一致させる（テストで照合）
   const DEFAULT_WEIGHTS = {
     hair: 0.15, upper: 0.30, lower: 0.25, shoes: 0.10,
     accessory: 0.10, silhouette: 0.07, pattern: 0.03,
