@@ -192,7 +192,73 @@
       .slice(0, Math.max(1, topN || 2)).map(x => x[1]);
   }
 
-  const api = { cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, sharpnessScore, rankFrames, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
+
+  // 記録の硬い上限（ウォッチドッグ）：どのawaitが返らなくても、開始からlimitMsで
+  // 必ずonTimeoutを呼ぶ。段階（stage）を保持するので、どこで止まっていたか表示できる。
+  // 同期処理でメインスレッドが塞がっている間はタイマーも動けないが、
+  // 塞ぎが解けた直後のtickで上限超過を検知して終了させる。
+  function createWatchdog(opts) {
+    const limitMs = opts.limitMs;
+    const intervalMs = opts.intervalMs || 200;
+    const now = opts.now || Date.now;
+    const setIntervalFn = opts.setIntervalFn || setInterval;
+    const clearIntervalFn = opts.clearIntervalFn || clearInterval;
+    let startedAt = null, stage = opts.initialStage || '開始', finished = false, timer = null;
+    function elapsedMs() { return startedAt == null ? 0 : now() - startedAt; }
+    function stopTimer() { if (timer != null) { clearIntervalFn(timer); timer = null; } }
+    function tick() {
+      if (finished) return;
+      const e = elapsedMs();
+      if (opts.onTick) opts.onTick(e, stage);
+      if (e >= limitMs && !finished) {
+        finished = true; stopTimer();
+        if (opts.onTimeout) opts.onTimeout(elapsedMs(), stage);
+      }
+    }
+    return {
+      start() {
+        startedAt = now();
+        timer = setIntervalFn(tick, intervalMs);
+        if (opts.onTick) opts.onTick(0, stage);
+      },
+      setStage(s) { stage = s; },
+      getStage() { return stage; },
+      elapsedMs,
+      isFinished() { return finished; },
+      finish() {
+        if (finished) return false;
+        finished = true; stopTimer();
+        return true;
+      },
+    };
+  }
+
+  // 返ってこないかもしれないPromiseに上限を付ける。遅れて返ってきた結果は捨てる。
+  function withTimeout(promise, ms, fallback) {
+    if (ms <= 0) return Promise.resolve(fallback);
+    return Promise.race([
+      Promise.resolve(promise).catch(() => fallback),
+      new Promise(r => setTimeout(() => r(fallback), ms)),
+    ]);
+  }
+
+
+  // 「あと○秒」の計算。撮影開始前は硬い上限までの残り、撮影開始後は
+  // 撮影残り＋解析・保存の余裕。表示側の独立タイマーから毎回呼ぶので、
+  // どのawaitで止まっていてもカウントダウン自体は進み続ける。
+  function recordRemainingSec(o) {
+    const elapsedSec = (o.elapsedMs || 0) / 1000;
+    let remain;
+    if (o.shootStartElapsedMs != null) {
+      remain = (o.shootSec || 0) + (o.analyzeAllowanceSec || 0) -
+        (elapsedSec - o.shootStartElapsedMs / 1000);
+    } else {
+      remain = (o.limitMs || 0) / 1000 - elapsedSec;
+    }
+    return Math.max(0, remain);
+  }
+
+  const api = { createWatchdog, withTimeout, recordRemainingSec, cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, sharpnessScore, rankFrames, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.StalkerLogic = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -29,6 +29,7 @@
   .muted{color:#666;font-size:13px}
   input[type=number]{width:56px;font-size:16px;padding:6px}
   input[type=text]{font-size:16px;padding:8px;border-radius:8px;border:1px solid #bbb}
+  select{font-size:17px;min-height:44px;padding:8px;border-radius:8px;border:1px solid #bbb;background:#fff}
   #bigBtn{width:100%;min-height:96px;font-size:26px;font-weight:bold;border-radius:18px;background:#2b6cb0;color:#fff;border:none;margin:10px 0 4px}
   #bigBtn:disabled{opacity:.55}
   details{margin:14px 0}
@@ -40,7 +41,18 @@
 <p class="muted">気になる人がいたら、下の大きなボタンを押すだけです。記録はこの端末の中だけに保存されます。</p>
 <video id="cam" autoplay playsinline muted></video>
 <button id="bigBtn">記録する（3秒）</button>
-<p class="muted" style="text-align:center;margin:2px 0 8px">押すと前面カメラが起動し、3秒間記録します。振り返らなくて大丈夫です。音は出ません。</p>
+<p class="muted" style="text-align:center;margin:2px 0 8px">押すと前面カメラが起動し、<span id="burstCaptionSec">3</span>秒間記録します。振り返らなくて大丈夫です。音は出ません。</p>
+<div class="row" style="justify-content:center">
+  <label>記録時間
+    <select id="burstSecSel">
+      <option value="1">1秒</option>
+      <option value="2">2秒</option>
+      <option value="3" selected>3秒</option>
+      <option value="4">4秒</option>
+      <option value="5">5秒</option>
+    </select>
+  </label>
+</div>
 <div class="row">
   <button class="primary" id="startBtn">カメラ開始</button>
   <button id="flipBtn">前後切替（今：前面）</button>
@@ -89,7 +101,7 @@
 <p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213h","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":2500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213i","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":3500,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script>
@@ -113,12 +125,25 @@ if (settings.alertCount) $('alertCount').value = settings.alertCount;
 if (settings.intervalSec) $('intervalSec').value = settings.intervalSec;
 $('keepDays').value = settings.keepDays != null ? settings.keepDays : params.keepDays;
 if (settings.placeLabel) $('placeLabel').value = settings.placeLabel;
+if (settings.burstSec) $('burstSecSel').value = String(Math.min(5, Math.max(1, settings.burstSec)));
 function saveSettings() {
   try { localStorage.setItem('sd_settings', JSON.stringify({
     alertCount: +$('alertCount').value, intervalSec: +$('intervalSec').value,
-    keepDays: +$('keepDays').value, placeLabel: $('placeLabel').value.trim() })); } catch (e) {}
+    keepDays: +$('keepDays').value, placeLabel: $('placeLabel').value.trim(),
+    burstSec: selectedBurstSec() })); } catch (e) {}
 }
+function selectedBurstSec() {
+  return Math.min(5, Math.max(1, +$('burstSecSel').value || params.burstSec || 3));
+}
+function updateDurationLabel() {
+  const sec = selectedBurstSec();
+  if (!capturing) $('bigBtn').textContent = '記録する（' + sec + '秒）';
+  $('burstBtn').textContent = '動画で撮影（' + sec + '秒）';
+  $('burstCaptionSec').textContent = sec;
+}
+$('burstSecSel').onchange = () => { saveSettings(); updateDurationLabel(); };
 let alertedKeys = new Set(safeParse('sd_alerted', []));
+let saveWarning = '';
 // 保存期間を過ぎた未確定記録を起動時に整理する
 if (window.StalkerLogic) {
   const keep = settings.keepDays != null ? settings.keepDays : params.keepDays;
@@ -137,14 +162,22 @@ function save() {
   };
   try { write(); return true; }
   catch (e) {
-    // 容量不足：古い記録の写真（サムネイル）から落として再試行する
-    let dropped = 0;
-    for (const m of sightings) {
-      if (m.thumb) { delete m.thumb; dropped++; }
-      try { write(); setStatus('保存容量が不足したため、古い写真' + dropped + '枚を落として記録を保存しました', true); return true; }
-      catch (e2) { /* 続ける */ }
+    // 容量不足：古い記録の写真（サムネイル）を半分ずつ落として再試行する
+    // （1枚ずつ全件を書き直すと記録が多いときに長時間固まるため）
+    const withThumb = sightings.filter(m => m.thumb);
+    let dropped = 0, idx = 0;
+    while (idx < withThumb.length) {
+      const batch = Math.max(1, Math.ceil((withThumb.length - idx) / 2));
+      for (let i = 0; i < batch && idx < withThumb.length; i++, idx++) { delete withThumb[idx].thumb; dropped++; }
+      try {
+        write();
+        saveWarning = '保存容量が不足したため、古い写真' + dropped + '枚を落として記録を保存しました';
+        setStatus(saveWarning, true);
+        return true;
+      } catch (e2) { /* 続ける */ }
     }
-    setStatus('記録を保存できません（端末の保存容量不足）。「記録を書き出す」で退避してから古い記録を消してください', true);
+    saveWarning = '記録を保存できません（端末の保存容量不足）。「記録を書き出す」で退避してから古い記録を消してください';
+    setStatus(saveWarning, true);
     return false;
   }
 }
@@ -165,7 +198,10 @@ let modelLoading = null;
 function loadScript(src) {
   return new Promise((resolve, reject) => {
     const el = document.createElement('script');
-    el.src = src; el.onload = resolve; el.onerror = () => reject(new Error('読込失敗: ' + src));
+    const timer = setTimeout(() => reject(new Error('読込が時間内に終わりませんでした: ' + src)), 8000);
+    el.src = src;
+    el.onload = () => { clearTimeout(timer); resolve(); };
+    el.onerror = () => { clearTimeout(timer); reject(new Error('読込失敗: ' + src)); };
     document.head.appendChild(el);
   });
 }
@@ -184,38 +220,64 @@ function ensureModel() {
   return modelLoading;
 }
 let starting = false;
-async function startCamera() {
-  if (starting) return;
+// getUserMediaが返ってこない場合（許可ダイアログ待ち・iOSの固まり）に上限を付ける。
+// 上限後に遅れて届いたストリームは即止める。
+function getStream(constraints, ms) {
+  const p = navigator.mediaDevices.getUserMedia(constraints);
+  let timedOut = false;
+  p.then(st => { if (timedOut) st.getTracks().forEach(t => t.stop()); }).catch(() => {});
+  return Promise.race([
+    p,
+    new Promise((_, reject) => setTimeout(() => {
+      timedOut = true;
+      const e = new Error('カメラ起動が時間内に終わりませんでした');
+      e.name = 'TimeoutError';
+      reject(e);
+    }, ms)),
+  ]);
+}
+async function startCamera(run) {
+  if (starting) return false;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     setStatus('このブラウザではカメラを使えません（Safariで開いてください）', true);
-    return;
+    return false;
   }
   starting = true;
   $('startBtn').disabled = true; $('flipBtn').disabled = true;
-  setStatus('カメラを起動しています…許可を求められたら「許可」を押してください');
+  if (!run) setStatus('カメラを起動しています…許可を求められたら「許可」を押してください');
   try {
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    let st;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing } }, audio: false });
+      st = await getStream({ video: { facingMode: { ideal: facing } }, audio: false }, params.cameraStartTimeoutMs || 3500);
     } catch (e1) {
+      if (e1.name === 'TimeoutError') throw e1; // 時間切れで再試行すると待ちが倍になるため
       // iOS SafariでfacingMode指定が失敗する場合のフォールバック
-      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      st = await getStream({ video: true, audio: false }, 2000);
     }
+    if (run && runDone(run)) { st.getTracks().forEach(t => t.stop()); return false; }
+    stream = st;
     const video = $('cam');
     video.srcObject = stream;
-    await video.play().catch(() => {});
+    // video.play()のPromiseが返らないことがあるため上限を付ける（映像自体はautoplayで出る）
+    await withTimeout(video.play().catch(() => {}), 1200, null);
+    if (run && runDone(run)) { stopCameraStream(); return false; }
     $('flipBtn').textContent = '前後切替（今：' + (facing === 'environment' ? '背面' : '前面') + '）';
-    setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）。「今すぐ撮影」で記録できます');
+    if (!run) setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）。「今すぐ撮影」で記録できます');
     ensureModel(); // 裏で読み込む。失敗しても撮影・記録はできる
+    return true;
   } catch (e) {
-    setStatus('カメラを開始できません（' + e.name + '）：' + e.message +
-      '／Safariの設定でカメラが許可されているか確認してください', true);
+    if (!run || !runDone(run)) {
+      setStatus('カメラを開始できません（' + e.name + '）：' + e.message +
+        '／Safariの設定でカメラが許可されているか確認してください', true);
+    }
+    return false;
   } finally {
     starting = false;
-    $('startBtn').disabled = false; $('flipBtn').disabled = false;
+    if (!activeRun) { $('startBtn').disabled = false; $('flipBtn').disabled = false; }
   }
 }
-$('startBtn').onclick = startCamera;
+$('startBtn').onclick = () => startCamera();
 $('flipBtn').onclick = () => {
   facing = facing === 'environment' ? 'user' : 'environment';
   startCamera();
@@ -277,9 +339,13 @@ function getPlace() {
   return new Promise(resolve => {
     const label = $('placeLabel').value.trim();
     if (!navigator.geolocation) return resolve({ label });
+    let settled = false;
+    const done = v => { if (!settled) { settled = true; resolve(v); } };
+    // 許可ダイアログ待ち等でコールバックが来ない場合の上限
+    setTimeout(() => done({ label }), 1800);
     navigator.geolocation.getCurrentPosition(
-      p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, label }),
-      () => resolve({ label }), { timeout: 1500, maximumAge: 60000 });
+      p => done({ lat: p.coords.latitude, lon: p.coords.longitude, label }),
+      () => done({ label }), { timeout: 1500, maximumAge: 60000 });
   });
 }
 
@@ -359,19 +425,17 @@ function cropThumb(canvas, x, y, w, h) {
   return c.toDataURL('image/jpeg', 0.6);
 }
 
-function withTimeout(promise, ms, fallback) {
-  if (ms <= 0) return Promise.resolve(fallback);
-  return Promise.race([
-    Promise.resolve(promise).catch(() => fallback),
-    new Promise(r => setTimeout(() => r(fallback), ms)),
-  ]);
-}
-async function detectBoxes(canvas, budgetMs) {
-  // モデル読み込み・検出で撮影終了を止めない。予算（既定4秒）を過ぎたら中央記録に切り替える。
-  // 以前はフレームごとに最大4秒待ち＋検出自体は無制限だったため、
-  // 3秒撮影の後も「動画撮影中」のまま十数秒終わらないことがあった。
+const withTimeout = StalkerLogic.withTimeout;
+async function detectBoxes(canvas, budgetMs, waitModelMs) {
+  // モデル読み込み・検出で撮影終了を止めない。
+  // 記録中はモデル未準備なら待たずに中央記録へ切り替える（読み込みは裏で続く）。
+  // 写真取り込みなど時間に余裕がある経路だけ waitModelMs 分だけ待つ。
   const deadline = Date.now() + (budgetMs == null ? 4000 : budgetMs);
-  await withTimeout(ensureModel(), deadline - Date.now(), null);
+  if (!model && waitModelMs > 0) {
+    await withTimeout(ensureModel(), Math.min(waitModelMs, Math.max(0, deadline - Date.now())), null);
+  } else if (!model) {
+    ensureModel();
+  }
   if (model && deadline - Date.now() > 0) {
     const preds = await withTimeout(model.detect(canvas), deadline - Date.now(), null);
     if (preds) {
@@ -404,51 +468,156 @@ function queueCandidates(newSightings) {
 }
 
 let capturing = false;
+
+// ---- 記録全体の硬い上限（ウォッチドッグ） ----
+// どのawait（カメラ起動・映像再生・フレーム待ち・モデル検出・位置情報）が
+// 返らなくても、開始から recordHardLimitMs（既定6秒）で必ず終了表示＋
+// カメラ停止＋ボタン復帰する。経過秒数と段階を常時表示し、
+// 止まっていた段階が報告で特定できるようにする。
+let activeRun = null, runSeq = 0;
+function releaseButtons() {
+  $('shotBtn').disabled = false; $('burstBtn').disabled = false;
+  $('bigBtn').disabled = false; $('bigBtn').textContent = '記録する（' + selectedBurstSec() + '秒）';
+  $('startBtn').disabled = false; $('flipBtn').disabled = false; $('stopBtn').disabled = false;
+}
+function lockButtons() {
+  $('shotBtn').disabled = true; $('burstBtn').disabled = true;
+  $('bigBtn').disabled = true; $('startBtn').disabled = true;
+  $('flipBtn').disabled = true; $('stopBtn').disabled = true;
+}
+function beginRecordRun(kind) {
+  saveWarning = '';
+  const shootSec = kind === 'burst' ? selectedBurstSec() : 0;
+  const limitMs = kind === 'burst'
+    ? shootSec * 1000 + (params.recordOverheadMs || 3500)
+    : 6000;
+  const run = { id: ++runSeq, kind, saved: false, watchdog: null, shootSec, limitMs, shootStartElapsedMs: null };
+  activeRun = run;
+  run.watchdog = StalkerLogic.createWatchdog({
+    limitMs,
+    intervalMs: 200,
+    initialStage: '開始',
+    onTick: (ms, stage) => {
+      // 独立タイマー（200msごと）で更新する。1213hの残り表示はフレーム取得
+      // ループの中でしか更新されず、カメラ起動・解析で止まると表示も止まっていた。
+      if (activeRun !== run || run.watchdog.isFinished()) return;
+      const remain = StalkerLogic.recordRemainingSec({
+        elapsedMs: ms, limitMs: run.limitMs,
+        shootStartElapsedMs: run.shootStartElapsedMs, shootSec: run.shootSec,
+        analyzeAllowanceSec: params.analyzeAllowanceSec || 1.7,
+      });
+      if (run.shootStartElapsedMs != null && stage.indexOf('撮影中') === 0) {
+        // 撮影中は選んだ秒数そのもののカウントダウン（3→2→1）
+        const shootRemain = StalkerLogic.recordRemainingSec({
+          elapsedMs: ms, limitMs: run.limitMs,
+          shootStartElapsedMs: run.shootStartElapsedMs, shootSec: run.shootSec,
+          analyzeAllowanceSec: 0,
+        });
+        $('bigBtn').textContent = '記録中…あと' + Math.max(1, Math.ceil(shootRemain)) + '秒';
+      } else if (run.shootStartElapsedMs != null) {
+        $('bigBtn').textContent = '記録中…あと約' + Math.max(1, Math.ceil(remain)) + '秒';
+      } else {
+        $('bigBtn').textContent = '準備中…経過' + (ms / 1000).toFixed(1) + '秒';
+      }
+      setStatus('記録中…あと約' + remain.toFixed(1) + '秒（経過' + (ms / 1000).toFixed(1) +
+        '秒／段階：' + stage + '）');
+    },
+    onTimeout: (ms, stage) => {
+      if (activeRun === run) activeRun = null;
+      capturing = false;
+      if (!autoTimer) stopCameraStream();
+      releaseButtons();
+      setStatus((run.saved
+        ? '記録は保存済みです。表示更新に時間がかかったため'
+        : '記録を終了しました（止まっていた段階：' + stage + '）') +
+        '／' + (ms / 1000).toFixed(1) + '秒で自動終了しました。もう一度記録できます' +
+        (saveWarning ? '／' + saveWarning : ''), true);
+    },
+  });
+  lockButtons();
+  run.watchdog.start();
+  return run;
+}
+function setStage(run, stage) { if (run && run.watchdog) run.watchdog.setStage(stage); }
+function runDone(run) { return !run || run.watchdog.isFinished() || activeRun !== run; }
+// 正常終了・エラー終了の後始末。ウォッチドッグで終了済みの場合は何も触らない
+// （新しい記録が始まっている可能性があるため）。
+function endRun(run, stopCam) {
+  if (activeRun !== run) return;
+  run.watchdog.finish();
+  activeRun = null;
+  capturing = false;
+  if (stopCam && !autoTimer) stopCameraStream();
+  releaseButtons();
+}
+async function ensureVideo(run) {
+  const video = $('cam');
+  if (!stream || !video.videoWidth) {
+    setStage(run, 'カメラ起動待ち');
+    await startCamera(run);
+    if (runDone(run)) return false;
+    if (!stream && !starting) return false; // 起動失敗の理由は表示済み
+    setStage(run, '映像待ち');
+    for (let i = 0; i < 30 && !video.videoWidth; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      if (runDone(run)) return false;
+    }
+    if (!stream || !video.videoWidth) {
+      setStatus('カメラ映像がまだ来ていません。少し待ってからもう一度押してください', true);
+      return false;
+    }
+  }
+  return true;
+}
+
 async function capture() {
   if (capturing) return;
   capturing = true;
-  $('shotBtn').disabled = true; $('burstBtn').disabled = true; $('bigBtn').disabled = true; $('bigBtn').textContent = '記録中…';
+  const run = beginRecordRun('shot');
   const video = $('cam');
   try {
-  if (!stream || !video.videoWidth) {
-    setStatus('カメラを開始してから撮影します…');
-    await startCamera();
-    for (let i = 0; i < 30 && !video.videoWidth; i++) await new Promise(r => setTimeout(r, 100));
-    if (!stream || !video.videoWidth) { setStatus('カメラ映像がまだ来ていません。少し待ってからもう一度押してください', true); return; }
-  }
-  setStatus('撮影中…');
-  const canvas = document.createElement('canvas');
-  const scale = 480 / video.videoWidth;
-  canvas.width = 480; canvas.height = Math.round(video.videoHeight * scale);
-  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-  const place = await getPlace();
-  const time = new Date().toISOString();
-  const boxes = await detectBoxes(canvas);
-  const added = boxes.map(([x, y, w, h]) => ({
-    id: Date.now() + Math.random(), time, place, source: 'camera',
-    feature: featureFromRegion(canvas, x, y, w, h), thumb: cropThumb(canvas, x, y, w, h),
-  }));
-  sightings.push(...added);
-  save();
-  queueCandidates(added);
-  save();
-  setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() + '）' +
-    (model ? '' : '／人物検出の準備ができていないため中央を記録しています') +
-    (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
-  render();
+    if (!await ensureVideo(run)) return;
+    if (runDone(run)) return;
+    setStage(run, '撮影');
+    const canvas = frameCanvas(video);
+    setStage(run, '場所取得待ち');
+    const place = await withTimeout(getPlace(), 1800, { label: $('placeLabel').value.trim() });
+    if (runDone(run)) return;
+    const time = new Date().toISOString();
+    setStage(run, '解析中');
+    const boxes = await detectBoxes(canvas, params.burstAnalyzeTimeoutMs || 1200);
+    if (runDone(run)) return;
+    setStage(run, '保存中');
+    const added = boxes.map(([x, y, w, h]) => ({
+      id: Date.now() + Math.random(), time, place, source: 'camera',
+      feature: featureFromRegion(canvas, x, y, w, h), thumb: cropThumb(canvas, x, y, w, h),
+    }));
+    sightings.push(...added);
+    save();
+    queueCandidates(added);
+    save();
+    run.saved = true;
+    setStage(run, '表示更新中');
+    render();
+    if (runDone(run)) return;
+    setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() +
+      '、合計' + (run.watchdog.elapsedMs() / 1000).toFixed(1) + '秒）' +
+      (model ? '' : '／人物検出の準備ができていないため中央を記録しています') +
+      (pendingCandidates.length ? '／確認してほしい候補があります' : '') +
+      (saveWarning ? '／' + saveWarning : ''));
   } catch (e) {
-    setStatus('撮影に失敗しました（' + e.name + '）：' + e.message, true);
+    if (!runDone(run)) setStatus('撮影に失敗しました（' + e.name + '）：' + e.message, true);
   } finally {
-    capturing = false;
-    $('shotBtn').disabled = false; $('burstBtn').disabled = false; $('bigBtn').disabled = false; $('bigBtn').textContent = '記録する（3秒）';
+    endRun(run, false);
   }
 }
 
 // ---- 動画で撮影：数秒サンプリングし、鮮明な上位フレームだけ解析（速度優先・動画は保存しない） ----
 function frameCanvas(video) {
   const canvas = document.createElement('canvas');
-  const scale = 480 / video.videoWidth;
-  canvas.width = 480; canvas.height = Math.round(video.videoHeight * scale);
+  const vw = video.videoWidth || 480, vh = video.videoHeight || 640;
+  const scale = 480 / vw;
+  canvas.width = 480; canvas.height = Math.max(2, Math.round(vh * scale));
   canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
@@ -466,44 +635,44 @@ function canvasSharpness(canvas) {
 async function burstCapture() {
   if (capturing) return;
   capturing = true;
-  $('shotBtn').disabled = true; $('burstBtn').disabled = true; $('bigBtn').disabled = true; $('bigBtn').textContent = '記録中…';
+  const run = beginRecordRun('burst');
   const video = $('cam');
   try {
-    if (!stream || !video.videoWidth) {
-      setStatus('カメラを開始してから撮影します…');
-      await startCamera();
-      for (let i = 0; i < 30 && !video.videoWidth; i++) await new Promise(r => setTimeout(r, 100));
-      if (!stream || !video.videoWidth) { setStatus('カメラ映像がまだ来ていません。少し待ってからもう一度押してください', true); return; }
-    }
+    if (!await ensureVideo(run)) return;
+    if (runDone(run)) return;
     const frames = [];
-    const count = Math.max(1, Math.round(params.burstSec * 1000 / params.burstIntervalMs));
+    const count = Math.max(1, Math.round(run.shootSec * 1000 / params.burstIntervalMs));
+    run.shootStartElapsedMs = run.watchdog.elapsedMs();
     const placePromise = getPlace(); // 場所取得は撮影と並行し、終了後に待たせない
-    const shootStart = Date.now();
     for (let i = 0; i < count; i++) {
-      const remainSec = Math.max(0, params.burstSec - (Date.now() - shootStart) / 1000);
-      setStatus('記録中…あと約' + remainSec.toFixed(1) + '秒（' + (i + 1) + '/' + count + '）');
-      $('bigBtn').textContent = '記録中…あと約' + Math.ceil(remainSec) + '秒';
+      if (runDone(run)) return;
+      setStage(run, '撮影中 ' + (i + 1) + '/' + count);
       frames.push(frameCanvas(video));
       if (i < count - 1) await new Promise(r => setTimeout(r, params.burstIntervalMs));
     }
-    // 撮影はここで終了。解析中であることを表示し、カメラも止めて終了を明確にする
-    setStatus('撮影が終わりました。解析中…');
-    $('bigBtn').textContent = '解析中…';
+    if (runDone(run)) return;
+    // 撮影はここで終了。カメラも止めて終了を明確にする
+    setStage(run, '解析中');
     if (!autoTimer) stopCameraStream();
     const t0 = performance.now();
     const scores = frames.map(canvasSharpness);
     const topIdx = StalkerLogic.rankFrames(scores, params.burstAnalyzeTop);
     // 鮮明な上位だけ人物検出し、人物が最も大きく写ったフレームを採用する。
     // 解析全体に上限（burstAnalyzeTimeoutMs）を付け、過ぎたら中央記録で必ず終える
-    const analyzeDeadline = Date.now() + (params.burstAnalyzeTimeoutMs || 2500);
+    const analyzeDeadline = Date.now() + (params.burstAnalyzeTimeoutMs || 1200);
     let best = null;
     for (const idx of topIdx) {
       const boxes = await detectBoxes(frames[idx], Math.max(0, analyzeDeadline - Date.now()));
+      if (runDone(run)) return;
       const area = boxes.reduce((a, b) => a + b[2] * b[3], 0);
       if (!best || area > best.area) best = { canvas: frames[idx], boxes, area, idx };
     }
+    if (!best) best = { canvas: frames[0], boxes: [[frames[0].width * 0.25, frames[0].height * 0.1, frames[0].width * 0.5, frames[0].height * 0.8]], idx: 0 };
+    setStage(run, '場所取得待ち');
     const place = await withTimeout(placePromise, 500, { label: $('placeLabel').value.trim() });
+    if (runDone(run)) return;
     const time = new Date().toISOString();
+    setStage(run, '保存中');
     const added = best.boxes.map(([x, y, w, h]) => ({
       id: Date.now() + Math.random(), time, place, source: 'burst',
       feature: featureFromRegion(best.canvas, x, y, w, h), thumb: cropThumb(best.canvas, x, y, w, h),
@@ -512,16 +681,19 @@ async function burstCapture() {
     save();
     queueCandidates(added);
     save();
-    setStatus('記録が終わりました：' + best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
-      '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms）。もう一度記録できます' +
-      (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
+    run.saved = true;
+    setStage(run, '表示更新中');
     render();
+    if (runDone(run)) return;
+    setStatus('記録が終わりました：' + best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
+      '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms、合計' +
+      (run.watchdog.elapsedMs() / 1000).toFixed(1) + '秒）。もう一度記録できます' +
+      (pendingCandidates.length ? '／確認してほしい候補があります' : '') +
+      (saveWarning ? '／' + saveWarning : ''));
   } catch (e) {
-    setStatus('動画撮影に失敗しました（' + e.name + '）：' + e.message, true);
+    if (!runDone(run)) setStatus('動画撮影に失敗しました（' + e.name + '）：' + e.message, true);
   } finally {
-    if (!autoTimer) stopCameraStream(); // 撮影終了＝カメラ停止（次回ボタンで再起動）
-    capturing = false;
-    $('shotBtn').disabled = false; $('burstBtn').disabled = false; $('bigBtn').disabled = false; $('bigBtn').textContent = '記録する（3秒）';
+    endRun(run, true); // 撮影終了＝カメラ停止（次回ボタンで再起動）
   }
 }
 $('burstBtn').onclick = burstCapture;
@@ -542,15 +714,15 @@ $('importFile').onchange = async (ev) => {
   setStatus('写真を取り込んでいます…');
   for (const file of files) {
     let img = null;
-    if (window.createImageBitmap) img = await createImageBitmap(file).catch(() => null);
+    if (window.createImageBitmap) img = await withTimeout(createImageBitmap(file).catch(() => null), 5000, null);
     if (!img) {
-      img = await new Promise(resolve => {
+      img = await withTimeout(new Promise(resolve => {
         const url = URL.createObjectURL(file);
         const el = new Image();
         el.onload = () => resolve(el);
         el.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
         el.src = url;
-      });
+      }), 5000, null);
     }
     if (!img) { setStatus('写真を読み込めませんでした：' + file.name, true); continue; }
     const canvas = document.createElement('canvas');
@@ -558,7 +730,7 @@ $('importFile').onchange = async (ev) => {
     canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
     canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
     const time = new Date(file.lastModified || Date.now()).toISOString();
-    const boxes = await detectBoxes(canvas);
+    const boxes = await detectBoxes(canvas, 6000, 4000);
     for (const [x, y, w, h] of boxes) {
       added.push({
         id: Date.now() + Math.random(), time, place: { label }, source: 'import',
@@ -684,6 +856,7 @@ function render() {
     (m.personId && persons[m.personId] && persons[m.personId].name ? '<br>' + esc(persons[m.personId].name) : '') +
     '</div></div></div>').join('') || '<p class="muted">まだ記録がありません</p>';
 }
+updateDurationLabel();
 render();
 </script>
 </body>
