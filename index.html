@@ -89,7 +89,7 @@
 <p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213g","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213h","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":2500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script>
@@ -359,18 +359,32 @@ function cropThumb(canvas, x, y, w, h) {
   return c.toDataURL('image/jpeg', 0.6);
 }
 
-async function detectBoxes(canvas) {
-  // モデル読み込みで撮影を止めない（最大4秒まで待つ）
-  await Promise.race([ensureModel(), new Promise(r => setTimeout(r, 4000))]);
-  if (model) {
-    try {
-      const preds = await model.detect(canvas);
+function withTimeout(promise, ms, fallback) {
+  if (ms <= 0) return Promise.resolve(fallback);
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    new Promise(r => setTimeout(() => r(fallback), ms)),
+  ]);
+}
+async function detectBoxes(canvas, budgetMs) {
+  // モデル読み込み・検出で撮影終了を止めない。予算（既定4秒）を過ぎたら中央記録に切り替える。
+  // 以前はフレームごとに最大4秒待ち＋検出自体は無制限だったため、
+  // 3秒撮影の後も「動画撮影中」のまま十数秒終わらないことがあった。
+  const deadline = Date.now() + (budgetMs == null ? 4000 : budgetMs);
+  await withTimeout(ensureModel(), deadline - Date.now(), null);
+  if (model && deadline - Date.now() > 0) {
+    const preds = await withTimeout(model.detect(canvas), deadline - Date.now(), null);
+    if (preds) {
       const scoreMin = facing === 'user' ? params.frontPersonScoreMin : params.personScoreMin;
       const boxes = preds.filter(p => p.class === 'person' && p.score >= scoreMin).map(p => p.bbox);
       if (boxes.length) return boxes;
-    } catch (e) { /* フォールバックへ */ }
+    }
   }
   return [[canvas.width * 0.25, canvas.height * 0.1, canvas.width * 0.5, canvas.height * 0.8]];
+}
+function stopCameraStream() {
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $('cam').srcObject = null;
 }
 
 // 新しい出現について候補を出し、確認キューに積む（近いものだけ・上位数件）
@@ -463,22 +477,32 @@ async function burstCapture() {
     }
     const frames = [];
     const count = Math.max(1, Math.round(params.burstSec * 1000 / params.burstIntervalMs));
+    const placePromise = getPlace(); // 場所取得は撮影と並行し、終了後に待たせない
+    const shootStart = Date.now();
     for (let i = 0; i < count; i++) {
-      setStatus('動画撮影中… ' + (i + 1) + '/' + count + '（人物に向けてください）');
+      const remainSec = Math.max(0, params.burstSec - (Date.now() - shootStart) / 1000);
+      setStatus('記録中…あと約' + remainSec.toFixed(1) + '秒（' + (i + 1) + '/' + count + '）');
+      $('bigBtn').textContent = '記録中…あと約' + Math.ceil(remainSec) + '秒';
       frames.push(frameCanvas(video));
       if (i < count - 1) await new Promise(r => setTimeout(r, params.burstIntervalMs));
     }
+    // 撮影はここで終了。解析中であることを表示し、カメラも止めて終了を明確にする
+    setStatus('撮影が終わりました。解析中…');
+    $('bigBtn').textContent = '解析中…';
+    if (!autoTimer) stopCameraStream();
     const t0 = performance.now();
     const scores = frames.map(canvasSharpness);
     const topIdx = StalkerLogic.rankFrames(scores, params.burstAnalyzeTop);
-    // 鮮明な上位だけ人物検出し、人物が最も大きく写ったフレームを採用する
+    // 鮮明な上位だけ人物検出し、人物が最も大きく写ったフレームを採用する。
+    // 解析全体に上限（burstAnalyzeTimeoutMs）を付け、過ぎたら中央記録で必ず終える
+    const analyzeDeadline = Date.now() + (params.burstAnalyzeTimeoutMs || 2500);
     let best = null;
     for (const idx of topIdx) {
-      const boxes = await detectBoxes(frames[idx]);
+      const boxes = await detectBoxes(frames[idx], Math.max(0, analyzeDeadline - Date.now()));
       const area = boxes.reduce((a, b) => a + b[2] * b[3], 0);
       if (!best || area > best.area) best = { canvas: frames[idx], boxes, area, idx };
     }
-    const place = await getPlace();
+    const place = await withTimeout(placePromise, 500, { label: $('placeLabel').value.trim() });
     const time = new Date().toISOString();
     const added = best.boxes.map(([x, y, w, h]) => ({
       id: Date.now() + Math.random(), time, place, source: 'burst',
@@ -488,13 +512,14 @@ async function burstCapture() {
     save();
     queueCandidates(added);
     save();
-    setStatus(best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
-      '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms）' +
+    setStatus('記録が終わりました：' + best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
+      '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms）。もう一度記録できます' +
       (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
     render();
   } catch (e) {
     setStatus('動画撮影に失敗しました（' + e.name + '）：' + e.message, true);
   } finally {
+    if (!autoTimer) stopCameraStream(); // 撮影終了＝カメラ停止（次回ボタンで再起動）
     capturing = false;
     $('shotBtn').disabled = false; $('burstBtn').disabled = false; $('bigBtn').disabled = false; $('bigBtn').textContent = '記録する（3秒）';
   }
