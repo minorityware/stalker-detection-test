@@ -29,12 +29,18 @@
   .muted{color:#666;font-size:13px}
   input[type=number]{width:56px;font-size:16px;padding:6px}
   input[type=text]{font-size:16px;padding:8px;border-radius:8px;border:1px solid #bbb}
+  #bigBtn{width:100%;min-height:96px;font-size:26px;font-weight:bold;border-radius:18px;background:#2b6cb0;color:#fff;border:none;margin:10px 0 4px}
+  #bigBtn:disabled{opacity:.55}
+  details{margin:14px 0}
+  summary{font-size:16px;padding:10px 4px;cursor:pointer;color:#444}
 </style>
 </head>
 <body>
 <h1>ストーカー検出アプリ 試作 <span class="muted" id="buildId"></span></h1>
-<p class="muted">写真と記録はこの端末の中だけに保存されます。顔の特徴データは作らず、服装・体格・シルエットで候補を出し、同じ人かどうかはあなたが確認します。</p>
+<p class="muted">気になる人がいたら、下の大きなボタンを押すだけです。記録はこの端末の中だけに保存されます。</p>
 <video id="cam" autoplay playsinline muted></video>
+<button id="bigBtn">記録する（3秒）</button>
+<p class="muted" style="text-align:center;margin:2px 0 8px">押すとカメラが起動し、3秒間記録します。音は出ません。</p>
 <div class="row">
   <button class="primary" id="startBtn">カメラ開始</button>
   <button id="flipBtn">前後切替</button>
@@ -48,6 +54,7 @@
 <div class="row">
   <label>場所の名前 <input type="text" id="placeLabel" placeholder="例：駅前"></label>
 </div>
+<details><summary>写真を取り込む・設定（必要なときだけ）</summary>
 <div class="card">
   <h2 style="margin-top:0">写真を取り込む</h2>
   <p class="muted">既存の写真から人物を切り抜いて記録に加えます。名前やメモを付けておくと、後で見分けやすくなります。</p>
@@ -67,6 +74,7 @@
   </div>
   <p class="muted" id="status" style="display:none"></p>
 </div>
+</details>
 <h2>確認してほしい候補</h2>
 <div id="candidates"></div>
 <h2>注意人物の候補</h2>
@@ -78,10 +86,10 @@
   <button id="exportBtn">記録を書き出す（相談用）</button>
   <button id="clearBtn">記録をすべて消す</button>
 </div>
-<p class="muted">通知は「記録を確認してください」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
+<p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213e","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213f","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script>
@@ -384,7 +392,7 @@ let capturing = false;
 async function capture() {
   if (capturing) return;
   capturing = true;
-  $('shotBtn').disabled = true; $('burstBtn').disabled = true;
+  $('shotBtn').disabled = true; $('burstBtn').disabled = true; $('bigBtn').disabled = true; $('bigBtn').textContent = '記録中…';
   const video = $('cam');
   try {
   if (!stream || !video.videoWidth) {
@@ -417,7 +425,7 @@ async function capture() {
     setStatus('撮影に失敗しました（' + e.name + '）：' + e.message, true);
   } finally {
     capturing = false;
-    $('shotBtn').disabled = false; $('burstBtn').disabled = false;
+    $('shotBtn').disabled = false; $('burstBtn').disabled = false; $('bigBtn').disabled = false; $('bigBtn').textContent = '記録する（3秒）';
   }
 }
 
@@ -443,7 +451,7 @@ function canvasSharpness(canvas) {
 async function burstCapture() {
   if (capturing) return;
   capturing = true;
-  $('shotBtn').disabled = true; $('burstBtn').disabled = true;
+  $('shotBtn').disabled = true; $('burstBtn').disabled = true; $('bigBtn').disabled = true; $('bigBtn').textContent = '記録中…';
   const video = $('cam');
   try {
     if (!stream || !video.videoWidth) {
@@ -487,10 +495,11 @@ async function burstCapture() {
     setStatus('動画撮影に失敗しました（' + e.name + '）：' + e.message, true);
   } finally {
     capturing = false;
-    $('shotBtn').disabled = false; $('burstBtn').disabled = false;
+    $('shotBtn').disabled = false; $('burstBtn').disabled = false; $('bigBtn').disabled = false; $('bigBtn').textContent = '記録する（3秒）';
   }
 }
 $('burstBtn').onclick = burstCapture;
+$('bigBtn').onclick = burstCapture;
 
 // ---- 写真取り込み ----
 $('importFile').onchange = async (ev) => {
@@ -637,7 +646,7 @@ function render() {
     if (c.isAlert && !alertedKeys.has(clusterKey(c))) {
       alertedKeys.add(clusterKey(c)); save();
       if (window.Notification && Notification.permission === 'granted') {
-        new Notification('記録を確認してください', { body: '気になる記録があります。アプリを開いて確認してください。' });
+        new Notification('お知らせ', { body: '新しいお知らせがあります。' });
       }
       // 許可の依頼は「通知を有効にする」ボタン（ユーザー操作）からだけ行う
     }
