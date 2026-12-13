@@ -4,7 +4,7 @@
 //                     accessory:[...], silhouette:[...], pattern:[...] }
 // 旧形式（数値配列）も受け付ける：前半=上半身、後半=下半身、末尾=体格比。
 (function (root) {
-  const VERSION = 'TEST 2026-1213l'; // index.htmlのbuildIdと必ず一致させる（テストで照合）
+  const VERSION = 'TEST 2026-1213m'; // index.htmlのbuildIdと必ず一致させる（テストで照合）
   const DEFAULT_WEIGHTS = {
     hair: 0.15, upper: 0.30, lower: 0.25, shoes: 0.10,
     accessory: 0.10, silhouette: 0.07, pattern: 0.03,
@@ -265,7 +265,42 @@
     return Math.max(0, remain);
   }
 
-  const api = { VERSION, createWatchdog, withTimeout, recordRemainingSec, cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, sharpnessScore, rankFrames, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
+  // フレームの明るさ統計。真っ黒・無地のフレーム（映像が来ていない状態）を
+  // 「撮影できた」ことにしないための実写確認に使う。grayは0..255の配列。
+  function frameStats(gray) {
+    if (!gray || !gray.length) return { mean: 0, std: 0, blackRatio: 1 };
+    let sum = 0, black = 0;
+    for (let i = 0; i < gray.length; i++) { sum += gray[i]; if (gray[i] < 8) black++; }
+    const mean = sum / gray.length;
+    let varSum = 0;
+    for (let i = 0; i < gray.length; i++) varSum += (gray[i] - mean) ** 2;
+    return { mean, std: Math.sqrt(varSum / gray.length), blackRatio: black / gray.length };
+  }
+  // 実写として使えるフレームか。暗い場所でも成立するよう判定は緩くし、
+  // ほぼ真っ黒で変化もないものだけを「映像が来ていない」とみなす。
+  function isUsableFrame(stats) {
+    if (!stats) return false;
+    return !(stats.mean < 3 && stats.std < 2) && stats.blackRatio < 0.995;
+  }
+  // 2フレーム間の平均明度差。止まった映像を繰り返し描くとほぼ0になる。
+  function frameMeanDiff(a, b) {
+    if (!a || !b || !a.length || !b.length) return 0;
+    const n = Math.min(a.length, b.length);
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += Math.abs(a[i] - b[i]);
+    return sum / n;
+  }
+  // 全フレームがほぼ同一＝映像が止まっている（実写の静止画でも
+  // センサーノイズで僅かに変化するため、閾値はごく小さく取る）
+  function framesLookFrozen(grays) {
+    if (!grays || grays.length < 2) return false;
+    for (let i = 1; i < grays.length; i++) {
+      if (frameMeanDiff(grays[0], grays[i]) > 0.05) return false;
+    }
+    return true;
+  }
+
+  const api = { VERSION, frameStats, isUsableFrame, frameMeanDiff, framesLookFrozen, createWatchdog, withTimeout, recordRemainingSec, cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, sharpnessScore, rankFrames, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.StalkerLogic = api;
 })(typeof window !== 'undefined' ? window : globalThis);

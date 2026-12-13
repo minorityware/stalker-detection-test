@@ -34,6 +34,9 @@
   select{font-size:17px;min-height:44px;padding:8px;border-radius:8px;border:1px solid #bbb;background:#fff}
   #bigBtn{width:100%;min-height:96px;font-size:26px;font-weight:bold;border-radius:18px;background:#2b6cb0;color:#fff;border:none;margin:10px 0 4px}
   #bigBtn:disabled{opacity:.55}
+  #lastResult{display:none;align-items:center;gap:12px;background:#f0fff4;border:2px solid #38a169;border-radius:12px;padding:10px 12px;margin:8px 0;font-size:17px;font-weight:bold}
+  #lastResult.error{background:#fff5f5;border-color:#c53030;color:#9b2c2c}
+  #lastResult img{width:72px;height:96px;object-fit:contain;background:#fff;border-radius:8px}
   details{margin:14px 0}
   summary{font-size:16px;padding:10px 4px;cursor:pointer;color:#444}
 </style>
@@ -64,6 +67,7 @@
   <button id="autoBtn">自動撮影：OFF</button>
   <button id="stopBtn">カメラ停止</button>
 </div>
+<div id="lastResult"><img id="lastResultImg" alt="" style="display:none"><div id="lastResultText"></div></div>
 <div id="statusBar">下の大きな「記録する」ボタンを押してください</div>
 <p class="muted">「動画で撮影」は3秒間0.5秒ごとに映像を取り、最も鮮明で人物が大きく写った1枚だけを解析します。動画自体は保存しません。</p>
 <div class="row">
@@ -108,16 +112,16 @@
 <p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213l","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":3500,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"cameraIdleStopSec":300,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213m","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":7000,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"cameraIdleStopSec":300,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
-<script src="src/logic.js?v=1213l"></script>
+<script src="src/logic.js?v=1213m"></script>
 <script>
 const params = JSON.parse(document.getElementById('game-params').textContent);
 document.getElementById('buildId').textContent = params.buildId;
 // 版ずれ防止：indexとlogic.jsが同じ版でなければ、キャッシュを避けて1回だけ読み直す。
 // （GitHub Pagesは10分キャッシュされるため、片方だけ古い版になることがある）
 (function checkLogicVersion() {
-  const required = ['createWatchdog','withTimeout','recordRemainingSec','clusterSightings','findCandidates','partSimilarities','pruneOldSightings','buildExportText','sharpnessScore','rankFrames','escapeHtml'];
+  const required = ['frameStats','isUsableFrame','framesLookFrozen','createWatchdog','withTimeout','recordRemainingSec','clusterSightings','findCandidates','partSimilarities','pruneOldSightings','buildExportText','sharpnessScore','rankFrames','escapeHtml'];
   const L = window.StalkerLogic;
   const ok = L && L.VERSION === params.buildId && required.every(k => typeof L[k] === 'function');
   if (ok) return;
@@ -226,6 +230,16 @@ function setStatus(t, isError) {
   bar.textContent = t;
   bar.className = isError ? 'error' : '';
   $('status').textContent = t;
+}
+// 終了後に「撮影できたか」が一目で分かる結果表示（採用フレームの写真＋件数）
+function showResult(text, thumbSrc, isError) {
+  const box = $('lastResult');
+  box.style.display = 'flex';
+  box.className = isError ? 'error' : '';
+  $('lastResultText').textContent = text;
+  const img = $('lastResultImg');
+  if (thumbSrc) { img.src = thumbSrc; img.style.display = ''; }
+  else { img.removeAttribute('src'); img.style.display = 'none'; }
 }
 window.addEventListener('error', e => setStatus('エラー：' + (e.message || '不明') + '（この表示を伝えてください）', true));
 window.addEventListener('unhandledrejection', e => setStatus('エラー：' + ((e.reason && e.reason.message) || e.reason || '不明'), true));
@@ -614,7 +628,7 @@ function beginRecordRun(kind) {
   const shootSec = kind === 'burst' ? selectedBurstSec() : 0;
   const limitMs = kind === 'burst'
     ? shootSec * 1000 + (params.recordOverheadMs || 3500)
-    : 6000;
+    : 9000;
   const run = { id: ++runSeq, kind, saved: false, watchdog: null, shootSec, limitMs, shootStartElapsedMs: null };
   activeRun = run;
   run.watchdog = StalkerLogic.createWatchdog({
@@ -681,24 +695,74 @@ function endRun(run, stopCam) {
     try { $('bigBtn').scrollIntoView({ block: 'center' }); } catch (e) {}
   }
 }
-async function ensureVideo(run) {
+// 映像が実際に流れているか確認する。2回目以降の記録で、カメラは起動したまま
+// でも映像が止まっている（iOSが画面外・許可ダイアログ等で再生を止める）ことが
+// あり、従来はvideoWidthがあるだけで素通りして、止まった映像・真っ黒な映像を
+// 「撮影成功」にしていた。再生位置が進み、真っ黒でないフレームが取れるまで待つ。
+function sampleVideoGray(video) {
+  const w = 48, h = 36;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(video, 0, 0, w, h);
+  const img = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) gray[i] = (img[i * 4] + img[i * 4 + 1] + img[i * 4 + 2]) / 3;
+  return gray;
+}
+async function waitLiveVideo(run, timeoutMs) {
   const video = $('cam');
-  if (!stream || !video.videoWidth) {
-    setStage(run, 'カメラ起動待ち');
-    await startCamera(run);
-    if (runDone(run)) return false;
-    if (!stream && !starting) return false; // 起動失敗の理由は表示済み
-    setStage(run, '映像待ち');
-    for (let i = 0; i < 30 && !video.videoWidth; i++) {
-      await new Promise(r => setTimeout(r, 100));
-      if (runDone(run)) return false;
+  hideCamPlaceholder(); // 映像枠が隠れたまま撮影しない
+  if (stream && video.srcObject !== stream) video.srcObject = stream;
+  video.play().catch(() => {});
+  const deadline = Date.now() + timeoutMs;
+  let firstTime = null, firstGray = null;
+  while (Date.now() < deadline) {
+    if (run && runDone(run)) return false;
+    if (streamAlive() && video.videoWidth && video.readyState >= 2) {
+      if (video.paused) video.play().catch(() => {});
+      const gray = sampleVideoGray(video);
+      const usable = StalkerLogic.isUsableFrame(StalkerLogic.frameStats(gray));
+      if (firstTime == null) { firstTime = video.currentTime; firstGray = gray; }
+      const timeAdvanced = video.currentTime > firstTime + 0.05;
+      const pictureChanged = StalkerLogic.frameMeanDiff(firstGray, gray) > 0.05;
+      if (usable && (timeAdvanced || pictureChanged)) return true;
+      if (usable && Date.now() > deadline - 200 && timeAdvanced) return true;
     }
-    if (!stream || !video.videoWidth) {
-      setStatus('カメラ映像がまだ来ていません。少し待ってからもう一度押してください', true);
-      return false;
-    }
+    await new Promise(r => setTimeout(r, 150));
   }
-  return true;
+  // 最後に一度だけ判定する（短い待ちで再生位置が僅かに進んだ場合を拾う）
+  if (streamAlive() && video.videoWidth && video.readyState >= 2 && firstTime != null) {
+    const gray = sampleVideoGray(video);
+    return StalkerLogic.isUsableFrame(StalkerLogic.frameStats(gray)) &&
+      (video.currentTime > firstTime + 0.02 || StalkerLogic.frameMeanDiff(firstGray, gray) > 0.05);
+  }
+  return false;
+}
+async function ensureVideo(run) {
+  setStage(run, 'カメラ確認中');
+  if (streamAlive() && streamFacing === facing) {
+    // 2回目以降：起動したままのカメラが本当に映像を流しているか確認する
+    if (await waitLiveVideo(run, 1500)) { scheduleIdleStop(); return true; }
+    if (runDone(run)) return false;
+    // 止まっていたら一度だけ再起動して確認し直す
+    setStage(run, 'カメラ再起動中');
+    setStatus('カメラ映像が止まっていたため、再起動しています…');
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null; streamFacing = null; $('cam').srcObject = null;
+  } else if (streamAlive() && streamFacing !== facing) {
+    // 向きが違う場合はstartCamera側で切り替える
+  }
+  setStage(run, 'カメラ起動待ち');
+  await startCamera(run);
+  if (runDone(run)) return false;
+  if (!streamAlive()) return false; // 起動失敗の理由は表示済み
+  setStage(run, '映像確認中');
+  if (await waitLiveVideo(run, 2000)) { scheduleIdleStop(); return true; }
+  if (runDone(run)) return false;
+  showCamPlaceholder('カメラ映像が届きませんでした。下の大きなボタンでもう一度試してください。');
+  setStatus('カメラ映像が届かなかったため、記録しませんでした。もう一度押してください', true);
+  showResult('撮影できませんでした（カメラ映像が届きませんでした）。もう一度押してください', null, true);
+  return false;
 }
 
 async function capture() {
@@ -711,6 +775,11 @@ async function capture() {
     if (runDone(run)) return;
     setStage(run, '撮影');
     const canvas = frameCanvas(video);
+    if (!StalkerLogic.isUsableFrame(StalkerLogic.frameStats(sampleVideoGray(video)))) {
+      setStatus('映像が真っ黒だったため、記録しませんでした。もう一度押してください', true);
+      showResult('撮影できませんでした（映像が真っ黒でした）。もう一度押してください', null, true);
+      return;
+    }
     setStage(run, '場所取得待ち');
     const place = await withTimeout(getPlace(), 1800, { label: $('placeLabel').value.trim() });
     if (runDone(run)) return;
@@ -731,6 +800,8 @@ async function capture() {
     setStage(run, '表示更新中');
     render();
     if (runDone(run)) return;
+    showResult('撮影できました：' + boxes.length + '人を記録しました（記録は全部で' + sightings.length + '件）',
+      cropThumb(canvas, 0, 0, canvas.width, canvas.height));
     setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() +
       '、合計' + (run.watchdog.elapsedMs() / 1000).toFixed(1) + '秒）' +
       (model ? '' : '／人物検出の準備ができていないため中央を記録しています') +
@@ -771,7 +842,7 @@ async function burstCapture() {
   try {
     if (!await ensureVideo(run)) return;
     if (runDone(run)) return;
-    const frames = [];
+    const frames = [], frameGrays = [];
     const count = Math.max(1, Math.round(run.shootSec * 1000 / params.burstIntervalMs));
     run.shootStartElapsedMs = run.watchdog.elapsedMs();
     const placePromise = getPlace(); // 場所取得は撮影と並行し、終了後に待たせない
@@ -779,9 +850,19 @@ async function burstCapture() {
       if (runDone(run)) return;
       setStage(run, '撮影中 ' + (i + 1) + '/' + count);
       frames.push(frameCanvas(video));
+      frameGrays.push(sampleVideoGray(video));
       if (i < count - 1) await new Promise(r => setTimeout(r, params.burstIntervalMs));
     }
     if (runDone(run)) return;
+    // 実写確認：全フレーム真っ黒、または全く同じ絵（映像が止まっていた）なら
+    // 撮影できたことにせず、記録しないで知らせる
+    const usableCount = frameGrays.filter(g =>
+      StalkerLogic.isUsableFrame(StalkerLogic.frameStats(g))).length;
+    if (!usableCount || (count >= 2 && StalkerLogic.framesLookFrozen(frameGrays))) {
+      setStatus('映像が止まっていた（または真っ黒だった）ため、記録しませんでした。もう一度押してください', true);
+      showResult('撮影できませんでした（映像が止まっていました）。もう一度押してください', null, true);
+      return;
+    }
     // 撮影はここで終了。カメラは次の記録で許可を再要求しないよう起動したままにする
     setStage(run, '解析中');
     setStatus('撮影が終わりました。解析しています…');
@@ -816,6 +897,9 @@ async function burstCapture() {
     setStage(run, '表示更新中');
     render();
     if (runDone(run)) return;
+    showResult('撮影できました：' + best.boxes.length + '人を記録しました（記録は全部で' + sightings.length +
+      '件／' + run.shootSec + '秒・' + count + '枚から採用）',
+      cropThumb(best.canvas, 0, 0, best.canvas.width, best.canvas.height));
     setStatus('記録が終わりました：' + best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
       '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms、合計' +
       (run.watchdog.elapsedMs() / 1000).toFixed(1) + '秒）。もう一度記録できます' +
