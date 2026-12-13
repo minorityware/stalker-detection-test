@@ -101,12 +101,32 @@
 <p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213i","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":3500,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213j","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":3500,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
-<script src="src/logic.js"></script>
+<script src="src/logic.js?v=1213j"></script>
 <script>
 const params = JSON.parse(document.getElementById('game-params').textContent);
 document.getElementById('buildId').textContent = params.buildId;
+// 版ずれ防止：indexとlogic.jsが同じ版でなければ、キャッシュを避けて1回だけ読み直す。
+// （GitHub Pagesは10分キャッシュされるため、片方だけ古い版になることがある）
+(function checkLogicVersion() {
+  const required = ['createWatchdog','withTimeout','recordRemainingSec','clusterSightings','findCandidates','partSimilarities','pruneOldSightings','buildExportText','sharpnessScore','rankFrames','escapeHtml'];
+  const L = window.StalkerLogic;
+  const ok = L && L.VERSION === params.buildId && required.every(k => typeof L[k] === 'function');
+  if (ok) return;
+  const bar = document.getElementById('statusBar');
+  let reloaded = false;
+  try { reloaded = sessionStorage.getItem('sd_version_reload') === params.buildId; } catch (e) {}
+  if (!reloaded) {
+    try { sessionStorage.setItem('sd_version_reload', params.buildId); } catch (e) {}
+    if (bar) { bar.textContent = '新しい版を読み直しています…'; bar.className = 'error'; }
+    location.replace(location.pathname + '?v=' + encodeURIComponent(params.buildId.replace('TEST 2026-','')) + '&r=' + Date.now());
+  } else if (bar) {
+    bar.textContent = '読み込みに失敗しました。ページを閉じて、もう一度開いてください。';
+    bar.className = 'error';
+  }
+  throw new Error('logic version mismatch');
+})();
 const $ = id => document.getElementById(id);
 $('alertCount').value = params.alertPlaceCount;
 $('intervalSec').value = params.autoIntervalSec;
