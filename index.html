@@ -9,7 +9,11 @@
   h1{font-size:18px;margin:4px 0}
   h2{font-size:16px;margin:16px 0 6px}
   video{width:100%;border-radius:12px;background:#000;aspect-ratio:3/4;object-fit:cover}
-  button{font-size:16px;padding:12px 16px;border-radius:10px;border:1px solid #bbb;background:#fff;margin:4px 4px 4px 0}
+  button{font-size:17px;min-height:54px;padding:12px 18px;border-radius:10px;border:1px solid #bbb;background:#fff;margin:4px 4px 4px 0;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+  button:active{opacity:.7}
+  button:disabled{opacity:.45}
+  #statusBar{font-size:16px;font-weight:bold;background:#ebf4ff;border:1px solid #90cdf4;border-radius:10px;padding:10px 12px;margin:8px 0;min-height:24px}
+  #statusBar.error{background:#fff5f5;border-color:#fc8181;color:#9b2c2c}
   button.primary{background:#2b6cb0;color:#fff;border-color:#2b6cb0}
   button.yes{background:#276749;color:#fff;border-color:#276749}
   button.no{background:#fff;color:#c53030;border-color:#c53030}
@@ -37,6 +41,7 @@
   <button id="shotBtn">今すぐ撮影</button>
   <button id="autoBtn">自動撮影：OFF</button>
 </div>
+<div id="statusBar">「カメラ開始」を押してください</div>
 <div class="row">
   <label>場所の名前 <input type="text" id="placeLabel" placeholder="例：駅前"></label>
 </div>
@@ -56,7 +61,7 @@
     <label>別の場所で <input type="number" id="alertCount" min="2" max="10"> 回見たら知らせる</label>
     <label>自動撮影の間隔 <input type="number" id="intervalSec" min="2" max="60"> 秒</label>
   </div>
-  <p class="muted" id="status">カメラ未開始</p>
+  <p class="muted" id="status" style="display:none"></p>
 </div>
 <h2>確認してほしい候補</h2>
 <div id="candidates"></div>
@@ -67,11 +72,9 @@
 <button id="clearBtn">記録をすべて消す</button>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213b","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213c","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script>
 const params = JSON.parse(document.getElementById('game-params').textContent);
 document.getElementById('buildId').textContent = params.buildId;
@@ -80,11 +83,15 @@ $('alertCount').value = params.alertPlaceCount;
 $('intervalSec').value = params.autoIntervalSec;
 
 let stream = null, facing = 'environment', autoTimer = null, model = null;
-let sightings = JSON.parse(localStorage.getItem('sd_sightings') || '[]');
-let persons = JSON.parse(localStorage.getItem('sd_persons') || '{}'); // id -> {name, memo, excluded}
-let rejectedPairs = JSON.parse(localStorage.getItem('sd_rejected') || '[]');
+function safeParse(key, fallback) {
+  try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; }
+  catch (e) { return fallback; }
+}
+let sightings = safeParse('sd_sightings', []);
+let persons = safeParse('sd_persons', {}); // id -> {name, memo, excluded}
+let rejectedPairs = safeParse('sd_rejected', []);
 let pendingCandidates = []; // {sightingId, memberId, clusterPersonId, similarity}
-let alertedKeys = new Set(JSON.parse(localStorage.getItem('sd_alerted') || '[]'));
+let alertedKeys = new Set(safeParse('sd_alerted', []));
 
 function save() {
   localStorage.setItem('sd_sightings', JSON.stringify(sightings));
@@ -92,29 +99,78 @@ function save() {
   localStorage.setItem('sd_rejected', JSON.stringify(rejectedPairs));
   localStorage.setItem('sd_alerted', JSON.stringify([...alertedKeys]));
 }
-function setStatus(t) { $('status').textContent = t; }
+function setStatus(t, isError) {
+  const bar = $('statusBar');
+  bar.textContent = t;
+  bar.className = isError ? 'error' : '';
+  $('status').textContent = t;
+}
+window.addEventListener('error', e => setStatus('エラー：' + (e.message || '不明') + '（この表示を伝えてください）', true));
+window.addEventListener('unhandledrejection', e => setStatus('エラー：' + ((e.reason && e.reason.message) || e.reason || '不明'), true));
 function currentParams() {
   return { ...params, alertPlaceCount: Math.max(2, +$('alertCount').value || params.alertPlaceCount), rejectedPairs };
 }
 function personOf(c) { return c.personId ? (persons[c.personId] || {}) : {}; }
 
-async function ensureModel() {
-  if (!model && window.cocoSsd) {
-    setStatus('人物検出モデルを読み込み中…');
-    try { model = await cocoSsd.load(); setStatus('準備完了'); }
-    catch (e) { setStatus('モデル読込失敗：画面全体の特徴で記録します'); }
+let modelLoading = null;
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = src; el.onload = resolve; el.onerror = () => reject(new Error('読込失敗: ' + src));
+    document.head.appendChild(el);
+  });
+}
+function ensureModel() {
+  if (model) return Promise.resolve(model);
+  if (!modelLoading) {
+    modelLoading = (async () => {
+      try {
+        if (!window.tf) await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js');
+        if (!window.cocoSsd) await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+        model = await cocoSsd.load();
+      } catch (e) { model = null; modelLoading = null; }
+      return model;
+    })();
   }
-  return model;
+  return modelLoading;
 }
+let starting = false;
 async function startCamera() {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
-  $('cam').srcObject = stream;
-  setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）');
-  ensureModel();
+  if (starting) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus('このブラウザではカメラを使えません（Safariで開いてください）', true);
+    return;
+  }
+  starting = true;
+  $('startBtn').disabled = true; $('flipBtn').disabled = true;
+  setStatus('カメラを起動しています…許可を求められたら「許可」を押してください');
+  try {
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing } }, audio: false });
+    } catch (e1) {
+      // iOS SafariでfacingMode指定が失敗する場合のフォールバック
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    const video = $('cam');
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    $('flipBtn').textContent = '前後切替（今：' + (facing === 'environment' ? '背面' : '前面') + '）';
+    setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）。「今すぐ撮影」で記録できます');
+    ensureModel(); // 裏で読み込む。失敗しても撮影・記録はできる
+  } catch (e) {
+    setStatus('カメラを開始できません（' + e.name + '）：' + e.message +
+      '／Safariの設定でカメラが許可されているか確認してください', true);
+  } finally {
+    starting = false;
+    $('startBtn').disabled = false; $('flipBtn').disabled = false;
+  }
 }
-$('startBtn').onclick = () => startCamera().catch(e => setStatus('カメラを開始できません：' + e.message));
-$('flipBtn').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera().catch(e => setStatus(e.message)); };
+$('startBtn').onclick = startCamera;
+$('flipBtn').onclick = () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  startCamera();
+};
 $('autoBtn').onclick = () => {
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; $('autoBtn').textContent = '自動撮影：OFF'; }
   else {
@@ -136,7 +192,7 @@ function getPlace() {
     if (!navigator.geolocation) return resolve({ label });
     navigator.geolocation.getCurrentPosition(
       p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, label }),
-      () => resolve({ label }), { timeout: 3000, maximumAge: 60000 });
+      () => resolve({ label }), { timeout: 1500, maximumAge: 60000 });
   });
 }
 
@@ -217,11 +273,14 @@ function cropThumb(canvas, x, y, w, h) {
 }
 
 async function detectBoxes(canvas) {
-  await ensureModel();
+  // モデル読み込みで撮影を止めない（最大4秒まで待つ）
+  await Promise.race([ensureModel(), new Promise(r => setTimeout(r, 4000))]);
   if (model) {
-    const preds = await model.detect(canvas);
-    const boxes = preds.filter(p => p.class === 'person' && p.score >= params.personScoreMin).map(p => p.bbox);
-    if (boxes.length) return boxes;
+    try {
+      const preds = await model.detect(canvas);
+      const boxes = preds.filter(p => p.class === 'person' && p.score >= params.personScoreMin).map(p => p.bbox);
+      if (boxes.length) return boxes;
+    } catch (e) { /* フォールバックへ */ }
   }
   return [[canvas.width * 0.25, canvas.height * 0.1, canvas.width * 0.5, canvas.height * 0.8]];
 }
@@ -243,7 +302,14 @@ function queueCandidates(newSightings) {
 
 async function capture() {
   const video = $('cam');
-  if (!stream || !video.videoWidth) { setStatus('先にカメラを開始してください'); return; }
+  try {
+  if (!stream || !video.videoWidth) {
+    setStatus('カメラを開始してから撮影します…');
+    await startCamera();
+    for (let i = 0; i < 30 && !video.videoWidth; i++) await new Promise(r => setTimeout(r, 100));
+    if (!stream || !video.videoWidth) { setStatus('カメラ映像がまだ来ていません。少し待ってからもう一度押してください', true); return; }
+  }
+  setStatus('撮影中…');
   const canvas = document.createElement('canvas');
   const scale = 480 / video.videoWidth;
   canvas.width = 480; canvas.height = Math.round(video.videoHeight * scale);
@@ -261,6 +327,9 @@ async function capture() {
   setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() + '）' +
     (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
   render();
+  } catch (e) {
+    setStatus('撮影に失敗しました（' + e.name + '）：' + e.message, true);
+  }
 }
 
 // ---- 写真取り込み ----
@@ -275,9 +344,20 @@ $('importFile').onchange = async (ev) => {
     persons[personId] = { name: name || '名前なし', memo, excluded: false };
   }
   const added = [];
+  setStatus('写真を取り込んでいます…');
   for (const file of files) {
-    const img = await createImageBitmap(file).catch(() => null);
-    if (!img) continue;
+    let img = null;
+    if (window.createImageBitmap) img = await createImageBitmap(file).catch(() => null);
+    if (!img) {
+      img = await new Promise(resolve => {
+        const url = URL.createObjectURL(file);
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+        el.src = url;
+      });
+    }
+    if (!img) { setStatus('写真を読み込めませんでした：' + file.name, true); continue; }
     const canvas = document.createElement('canvas');
     const scale = Math.min(1, 720 / img.width);
     canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
@@ -329,6 +409,7 @@ function placeText(m) {
 }
 
 function render() {
+  if (!window.StalkerLogic) { setStatus('logic.jsを読み込めませんでした。再読み込みしてください', true); return; }
   // 候補確認カード
   const candDiv = $('candidates');
   candDiv.innerHTML = pendingCandidates.length ? '' : '<p class="muted">確認待ちの候補はありません</p>';
