@@ -39,10 +39,12 @@
   <button class="primary" id="startBtn">カメラ開始</button>
   <button id="flipBtn">前後切替</button>
   <button id="shotBtn">今すぐ撮影</button>
+  <button id="burstBtn">動画で撮影（3秒）</button>
   <button id="autoBtn">自動撮影：OFF</button>
   <button id="stopBtn">カメラ停止</button>
 </div>
 <div id="statusBar">「カメラ開始」を押してください</div>
+<p class="muted">「動画で撮影」は3秒間0.5秒ごとに映像を取り、最も鮮明で人物が大きく写った1枚だけを解析します。動画自体は保存しません。</p>
 <div class="row">
   <label>場所の名前 <input type="text" id="placeLabel" placeholder="例：駅前"></label>
 </div>
@@ -79,7 +81,7 @@
 <p class="muted">通知は「記録を確認してください」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213d","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213e","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script>
@@ -382,7 +384,7 @@ let capturing = false;
 async function capture() {
   if (capturing) return;
   capturing = true;
-  $('shotBtn').disabled = true;
+  $('shotBtn').disabled = true; $('burstBtn').disabled = true;
   const video = $('cam');
   try {
   if (!stream || !video.videoWidth) {
@@ -415,9 +417,80 @@ async function capture() {
     setStatus('撮影に失敗しました（' + e.name + '）：' + e.message, true);
   } finally {
     capturing = false;
-    $('shotBtn').disabled = false;
+    $('shotBtn').disabled = false; $('burstBtn').disabled = false;
   }
 }
+
+// ---- 動画で撮影：数秒サンプリングし、鮮明な上位フレームだけ解析（速度優先・動画は保存しない） ----
+function frameCanvas(video) {
+  const canvas = document.createElement('canvas');
+  const scale = 480 / video.videoWidth;
+  canvas.width = 480; canvas.height = Math.round(video.videoHeight * scale);
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+function canvasSharpness(canvas) {
+  // 縮小した明度で測る（速さ優先）
+  const w = 120, h = Math.max(2, Math.round(canvas.height * w / canvas.width));
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(canvas, 0, 0, w, h);
+  const img = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) gray[i] = (img[i * 4] + img[i * 4 + 1] + img[i * 4 + 2]) / 3;
+  return StalkerLogic.sharpnessScore(gray, w, h);
+}
+async function burstCapture() {
+  if (capturing) return;
+  capturing = true;
+  $('shotBtn').disabled = true; $('burstBtn').disabled = true;
+  const video = $('cam');
+  try {
+    if (!stream || !video.videoWidth) {
+      setStatus('カメラを開始してから撮影します…');
+      await startCamera();
+      for (let i = 0; i < 30 && !video.videoWidth; i++) await new Promise(r => setTimeout(r, 100));
+      if (!stream || !video.videoWidth) { setStatus('カメラ映像がまだ来ていません。少し待ってからもう一度押してください', true); return; }
+    }
+    const frames = [];
+    const count = Math.max(1, Math.round(params.burstSec * 1000 / params.burstIntervalMs));
+    for (let i = 0; i < count; i++) {
+      setStatus('動画撮影中… ' + (i + 1) + '/' + count + '（人物に向けてください）');
+      frames.push(frameCanvas(video));
+      if (i < count - 1) await new Promise(r => setTimeout(r, params.burstIntervalMs));
+    }
+    const t0 = performance.now();
+    const scores = frames.map(canvasSharpness);
+    const topIdx = StalkerLogic.rankFrames(scores, params.burstAnalyzeTop);
+    // 鮮明な上位だけ人物検出し、人物が最も大きく写ったフレームを採用する
+    let best = null;
+    for (const idx of topIdx) {
+      const boxes = await detectBoxes(frames[idx]);
+      const area = boxes.reduce((a, b) => a + b[2] * b[3], 0);
+      if (!best || area > best.area) best = { canvas: frames[idx], boxes, area, idx };
+    }
+    const place = await getPlace();
+    const time = new Date().toISOString();
+    const added = best.boxes.map(([x, y, w, h]) => ({
+      id: Date.now() + Math.random(), time, place, source: 'burst',
+      feature: featureFromRegion(best.canvas, x, y, w, h), thumb: cropThumb(best.canvas, x, y, w, h),
+    }));
+    sightings.push(...added);
+    save();
+    queueCandidates(added);
+    save();
+    setStatus(best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
+      '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms）' +
+      (pendingCandidates.length ? '／確認してほしい候補があります' : ''));
+    render();
+  } catch (e) {
+    setStatus('動画撮影に失敗しました（' + e.name + '）：' + e.message, true);
+  } finally {
+    capturing = false;
+    $('shotBtn').disabled = false; $('burstBtn').disabled = false;
+  }
+}
+$('burstBtn').onclick = burstCapture;
 
 // ---- 写真取り込み ----
 $('importFile').onchange = async (ev) => {
@@ -572,7 +645,7 @@ function render() {
   $('records').innerHTML = sightings.slice().reverse().map(m =>
     '<div class="card"><div class="row"><img class="thumb" src="' + (m.thumb || '') + '"><div>' +
     new Date(m.time).toLocaleString() + '<br>' + esc(placeText(m)) +
-    (m.source === 'import' ? '<br>写真から取り込み' : '') +
+    (m.source === 'import' ? '<br>写真から取り込み' : m.source === 'burst' ? '<br>動画から切り出し' : '') +
     (m.personId && persons[m.personId] && persons[m.personId].name ? '<br>' + esc(persons[m.personId].name) : '') +
     '</div></div></div>').join('') || '<p class="muted">まだ記録がありません</p>';
 }

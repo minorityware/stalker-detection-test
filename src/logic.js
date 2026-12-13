@@ -170,7 +170,29 @@
     return lines.join('\n');
   }
 
-  const api = { cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
+  // フレームの鮮明さ：隣接画素の明度差の平均（ぼけているほど小さい）。grayは0..255の配列。
+  function sharpnessScore(gray, width, height) {
+    if (!gray || width < 2 || height < 2) return 0;
+    let sum = 0, n = 0;
+    for (let y = 0; y < height; y += 2) {
+      for (let x = 0; x < width - 1; x += 2) {
+        sum += Math.abs(gray[y * width + x] - gray[y * width + x + 1]); n++;
+      }
+    }
+    for (let y = 0; y < height - 1; y += 2) {
+      for (let x = 0; x < width; x += 2) {
+        sum += Math.abs(gray[y * width + x] - gray[(y + 1) * width + x]); n++;
+      }
+    }
+    return n ? sum / n : 0;
+  }
+  // 鮮明さ上位のフレーム番号を返す（解析はこの1〜2枚だけにして速度を優先する）
+  function rankFrames(scores, topN) {
+    return scores.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0])
+      .slice(0, Math.max(1, topN || 2)).map(x => x[1]);
+  }
+
+  const api = { cosine, scalarSim, similarity, partSimilarities, escapeHtml, pruneOldSightings, buildExportText, sharpnessScore, rankFrames, normalizeFeature, haversineM, pairKey, clusterSightings, findCandidates, DEFAULT_WEIGHTS, PART_LABELS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.StalkerLogic = api;
 })(typeof window !== 'undefined' ? window : globalThis);
