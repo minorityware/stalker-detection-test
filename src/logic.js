@@ -4,7 +4,7 @@
 //                     accessory:[...], silhouette:[...], pattern:[...] }
 // 旧形式（数値配列）も受け付ける：前半=上半身、後半=下半身、末尾=体格比。
 (function (root) {
-  const VERSION = 'TEST 2026-1213j'; // index.htmlのbuildIdと必ず一致させる（テストで照合）
+  const VERSION = 'TEST 2026-1213k'; // index.htmlのbuildIdと必ず一致させる（テストで照合）
   const DEFAULT_WEIGHTS = {
     hair: 0.15, upper: 0.30, lower: 0.25, shoes: 0.10,
     accessory: 0.10, silhouette: 0.07, pattern: 0.03,
@@ -88,12 +88,18 @@
     for (const c of clusters) {
       const places = [];
       for (const m of c.members) {
+        const mp = m.place || {};
+        // 場所不明（位置情報OFF・名前なし）は「別の場所」の証拠にならないため
+        // 何回あっても1か所分として数える（位置情報を取らない既定でも誤警報しない）
+        const unknown = !mp.label && mp.lat == null;
         const known = places.some(p => {
-          if (p.label && m.place && m.place.label) return p.label === m.place.label;
-          const d = haversineM(p, m.place);
+          const pUnknown = !p.label && p.lat == null;
+          if (unknown || pUnknown) return unknown && pUnknown;
+          if (p.label && mp.label) return p.label === mp.label;
+          const d = haversineM(p, mp);
           return d != null && d <= placeRadiusM;
         });
-        if (!known) places.push(m.place || {});
+        if (!known) places.push(mp);
       }
       c.distinctPlaces = places.length;
       c.sightingCount = c.members.length;

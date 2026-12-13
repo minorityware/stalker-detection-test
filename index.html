@@ -9,6 +9,8 @@
   h1{font-size:18px;margin:4px 0}
   h2{font-size:16px;margin:16px 0 6px}
   video{width:100%;border-radius:12px;background:#000;aspect-ratio:3/4;object-fit:cover}
+  #camPlaceholder{border-radius:12px;background:#e8eef4;color:#33475b;min-height:190px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px;text-align:center;font-size:17px}
+  #camPlaceholder img{width:108px;height:144px;object-fit:cover;border-radius:10px}
   button{font-size:17px;min-height:54px;padding:12px 18px;border-radius:10px;border:1px solid #bbb;background:#fff;margin:4px 4px 4px 0;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
   button:active{opacity:.7}
   button:disabled{opacity:.45}
@@ -39,7 +41,8 @@
 <body>
 <h1>ストーカー検出アプリ 試作 <span class="muted" id="buildId"></span></h1>
 <p class="muted">気になる人がいたら、下の大きなボタンを押すだけです。記録はこの端末の中だけに保存されます。</p>
-<video id="cam" autoplay playsinline muted></video>
+<video id="cam" autoplay playsinline muted style="display:none"></video>
+<div id="camPlaceholder"><div id="camPlaceholderText">下の大きなボタンを押すと、前面カメラで記録が始まります。</div><img id="camPlaceholderImg" alt="" style="display:none"></div>
 <button id="bigBtn">記録する（3秒）</button>
 <p class="muted" style="text-align:center;margin:2px 0 8px">押すと前面カメラが起動し、<span id="burstCaptionSec">3</span>秒間記録します。振り返らなくて大丈夫です。音は出ません。</p>
 <div class="row" style="justify-content:center">
@@ -61,7 +64,7 @@
   <button id="autoBtn">自動撮影：OFF</button>
   <button id="stopBtn">カメラ停止</button>
 </div>
-<div id="statusBar">「カメラ開始」を押してください</div>
+<div id="statusBar">下の大きな「記録する」ボタンを押してください</div>
 <p class="muted">「動画で撮影」は3秒間0.5秒ごとに映像を取り、最も鮮明で人物が大きく写った1枚だけを解析します。動画自体は保存しません。</p>
 <div class="row">
   <label>場所の名前 <input type="text" id="placeLabel" placeholder="例：駅前"></label>
@@ -84,6 +87,10 @@
     <label>自動撮影の間隔 <input type="number" id="intervalSec" min="2" max="60"> 秒</label>
     <label>記録の保存期間 <input type="number" id="keepDays" min="0" max="365"> 日（0＝無期限）</label>
   </div>
+  <div class="row">
+    <label><input type="checkbox" id="useLocation"> 場所（位置情報）も記録する</label>
+  </div>
+  <p class="muted">既定はOFFです。OFFの間、位置情報の許可は求めません。ONにしたときだけ許可を求め、許可されなくても記録はできます。場所の名前だけでも記録できます。</p>
   <p class="muted" id="status" style="display:none"></p>
 </div>
 </details>
@@ -101,9 +108,9 @@
 <p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213j","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":3500,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213k","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"burstAnalyzeTimeoutMs":1200,"recordOverheadMs":3500,"analyzeAllowanceSec":1.7,"cameraStartTimeoutMs":3500,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
-<script src="src/logic.js?v=1213j"></script>
+<script src="src/logic.js?v=1213k"></script>
 <script>
 const params = JSON.parse(document.getElementById('game-params').textContent);
 document.getElementById('buildId').textContent = params.buildId;
@@ -146,11 +153,13 @@ if (settings.intervalSec) $('intervalSec').value = settings.intervalSec;
 $('keepDays').value = settings.keepDays != null ? settings.keepDays : params.keepDays;
 if (settings.placeLabel) $('placeLabel').value = settings.placeLabel;
 if (settings.burstSec) $('burstSecSel').value = String(Math.min(5, Math.max(1, settings.burstSec)));
+$('useLocation').checked = !!settings.useLocation;
 function saveSettings() {
   try { localStorage.setItem('sd_settings', JSON.stringify({
     alertCount: +$('alertCount').value, intervalSec: +$('intervalSec').value,
     keepDays: +$('keepDays').value, placeLabel: $('placeLabel').value.trim(),
-    burstSec: selectedBurstSec() })); } catch (e) {}
+    burstSec: selectedBurstSec(), useLocation: $('useLocation').checked,
+    geoDenied: !!settings.geoDenied })); } catch (e) {}
 }
 function selectedBurstSec() {
   return Math.min(5, Math.max(1, +$('burstSecSel').value || params.burstSec || 3));
@@ -162,6 +171,14 @@ function updateDurationLabel() {
   $('burstCaptionSec').textContent = sec;
 }
 $('burstSecSel').onchange = () => { saveSettings(); updateDurationLabel(); };
+$('useLocation').onchange = () => {
+  // 利用者が自分でONにしたときだけ、次回記録で一度だけ許可を求める
+  if ($('useLocation').checked) settings.geoDenied = false;
+  saveSettings();
+  setStatus($('useLocation').checked
+    ? '場所も記録します。次の記録のときに一度だけ許可を求めます'
+    : '場所は記録しません。位置情報の許可は求めません');
+};
 let alertedKeys = new Set(safeParse('sd_alerted', []));
 let saveWarning = '';
 // 保存期間を過ぎた未確定記録を起動時に整理する
@@ -279,6 +296,7 @@ async function startCamera(run) {
     stream = st;
     const video = $('cam');
     video.srcObject = stream;
+    hideCamPlaceholder();
     // video.play()のPromiseが返らないことがあるため上限を付ける（映像自体はautoplayで出る）
     await withTimeout(video.play().catch(() => {}), 1200, null);
     if (run && runDone(run)) { stopCameraStream(); return false; }
@@ -288,6 +306,7 @@ async function startCamera(run) {
     return true;
   } catch (e) {
     if (!run || !runDone(run)) {
+      showCamPlaceholder('カメラを開始できませんでした。下の大きなボタンでもう一度試せます。');
       setStatus('カメラを開始できません（' + e.name + '）：' + e.message +
         '／Safariの設定でカメラが許可されているか確認してください', true);
     }
@@ -331,8 +350,7 @@ $('keepDays').onchange = () => {
 };
 $('stopBtn').onclick = () => {
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; $('autoBtn').textContent = '自動撮影：OFF'; }
-  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-  $('cam').srcObject = null;
+  stopCameraStream('カメラを止めました。下の大きなボタンで記録できます。');
   setStatus('カメラを止めました。再開は「カメラ開始」を押してください');
 };
 $('notifyBtn').onclick = async () => {
@@ -355,17 +373,34 @@ $('exportBtn').onclick = () => {
   setStatus('記録を書き出しました（日時と場所の一覧、写真は含みません）');
 };
 
+let lastPlace = null, lastPlaceAt = 0;
 function getPlace() {
+  const label = $('placeLabel').value.trim();
+  // 位置情報は既定で取得しない（許可ダイアログで記録を妨げないため）。
+  // 設定で利用者がONにした場合だけ求め、拒否されたら二度と求めない。
+  if (!$('useLocation').checked || settings.geoDenied || !navigator.geolocation) {
+    return Promise.resolve({ label });
+  }
+  if (lastPlace && Date.now() - lastPlaceAt < 300000) {
+    return Promise.resolve({ ...lastPlace, label });
+  }
   return new Promise(resolve => {
-    const label = $('placeLabel').value.trim();
-    if (!navigator.geolocation) return resolve({ label });
     let settled = false;
     const done = v => { if (!settled) { settled = true; resolve(v); } };
-    // 許可ダイアログ待ち等でコールバックが来ない場合の上限
     setTimeout(() => done({ label }), 1800);
     navigator.geolocation.getCurrentPosition(
-      p => done({ lat: p.coords.latitude, lon: p.coords.longitude, label }),
-      () => done({ label }), { timeout: 1500, maximumAge: 60000 });
+      p => {
+        lastPlace = { lat: p.coords.latitude, lon: p.coords.longitude };
+        lastPlaceAt = Date.now();
+        done({ ...lastPlace, label });
+      },
+      err => {
+        if (err && err.code === 1) { // 許可されなかった：以後は求めない
+          settings.geoDenied = true;
+          saveSettings();
+        }
+        done({ label });
+      }, { timeout: 1500, maximumAge: 60000 });
   });
 }
 
@@ -466,9 +501,26 @@ async function detectBoxes(canvas, budgetMs, waitModelMs) {
   }
   return [[canvas.width * 0.25, canvas.height * 0.1, canvas.width * 0.5, canvas.height * 0.8]];
 }
-function stopCameraStream() {
+// カメラ停止中は真っ黒な映像枠を出さず、案内／結果パネルを表示する。
+// （停止直後に大きな黒い四角だけが残り「画面が真っ暗で戻ってこない」と
+//  見える問題の対策。終了後は必ずこの画面＋大きなボタンが見える状態に戻す）
+function showCamPlaceholder(text, thumbSrc) {
+  const video = $('cam');
+  video.style.display = 'none';
+  $('camPlaceholder').style.display = 'flex';
+  if (text) $('camPlaceholderText').textContent = text;
+  const img = $('camPlaceholderImg');
+  if (thumbSrc) { img.src = thumbSrc; img.style.display = ''; }
+  else { img.removeAttribute('src'); img.style.display = 'none'; }
+}
+function hideCamPlaceholder() {
+  $('camPlaceholder').style.display = 'none';
+  $('cam').style.display = '';
+}
+function stopCameraStream(text, thumbSrc) {
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   $('cam').srcObject = null;
+  showCamPlaceholder(text || 'カメラは止まっています。下の大きなボタンで記録できます。', thumbSrc);
 }
 
 // 新しい出現について候補を出し、確認キューに積む（近いものだけ・上位数件）
@@ -545,8 +597,9 @@ function beginRecordRun(kind) {
     onTimeout: (ms, stage) => {
       if (activeRun === run) activeRun = null;
       capturing = false;
-      if (!autoTimer) stopCameraStream();
+      if (!autoTimer) stopCameraStream('記録が終わりました。下の大きなボタンでもう一度記録できます。');
       releaseButtons();
+      if (!autoTimer) { try { $('bigBtn').scrollIntoView({ block: 'center' }); } catch (e) {} }
       setStatus((run.saved
         ? '記録は保存済みです。表示更新に時間がかかったため'
         : '記録を終了しました（止まっていた段階：' + stage + '）') +
@@ -569,6 +622,10 @@ function endRun(run, stopCam) {
   capturing = false;
   if (stopCam && !autoTimer) stopCameraStream();
   releaseButtons();
+  if (!autoTimer) {
+    // 終了後は必ず元の画面（結果＋大きなボタン）が見える位置に戻す
+    try { $('bigBtn').scrollIntoView({ block: 'center' }); } catch (e) {}
+  }
 }
 async function ensureVideo(run) {
   const video = $('cam');
@@ -673,7 +730,7 @@ async function burstCapture() {
     if (runDone(run)) return;
     // 撮影はここで終了。カメラも止めて終了を明確にする
     setStage(run, '解析中');
-    if (!autoTimer) stopCameraStream();
+    if (!autoTimer) stopCameraStream('撮影が終わりました。解析しています…');
     const t0 = performance.now();
     const scores = frames.map(canvasSharpness);
     const topIdx = StalkerLogic.rankFrames(scores, params.burstAnalyzeTop);
@@ -705,6 +762,8 @@ async function burstCapture() {
     setStage(run, '表示更新中');
     render();
     if (runDone(run)) return;
+    showCamPlaceholder('記録が終わりました。下の大きなボタンでもう一度記録できます。',
+      added[0] && added[0].thumb);
     setStatus('記録が終わりました：' + best.boxes.length + '人を記録しました（動画' + count + '枚から' + (best.idx + 1) +
       '枚目を採用、解析' + Math.round(performance.now() - t0) + 'ms、合計' +
       (run.watchdog.elapsedMs() / 1000).toFixed(1) + '秒）。もう一度記録できます' +
@@ -798,6 +857,10 @@ function placeText(m) {
 }
 
 function render() {
+  try { renderInner(); }
+  catch (e) { setStatus('表示の更新に失敗しました（' + e.message + '）。記録自体は保存されています', true); }
+}
+function renderInner() {
   if (!window.StalkerLogic) { setStatus('logic.jsを読み込めませんでした。再読み込みしてください', true); return; }
   // 候補確認カード
   const candDiv = $('candidates');
