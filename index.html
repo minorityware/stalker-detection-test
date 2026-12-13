@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ストーカー検出アプリ 試作</title>
+<style>
+  body{font-family:-apple-system,sans-serif;margin:0;padding:12px;background:#f6f6f8;color:#222}
+  h1{font-size:18px;margin:4px 0}
+  video{width:100%;border-radius:12px;background:#000;aspect-ratio:3/4;object-fit:cover}
+  button{font-size:16px;padding:12px 16px;border-radius:10px;border:1px solid #bbb;background:#fff;margin:4px 4px 4px 0}
+  button.primary{background:#2b6cb0;color:#fff;border-color:#2b6cb0}
+  .row{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+  .card{background:#fff;border-radius:12px;padding:12px;margin:10px 0}
+  .alert{border:2px solid #c53030;background:#fff5f5}
+  .thumb{width:72px;height:96px;object-fit:cover;border-radius:8px;margin-right:8px}
+  .muted{color:#666;font-size:13px}
+  input[type=number]{width:56px;font-size:16px;padding:6px}
+  input[type=text]{font-size:16px;padding:8px;border-radius:8px;border:1px solid #bbb}
+</style>
+</head>
+<body>
+<h1>ストーカー検出アプリ 試作 <span class="muted" id="buildId"></span></h1>
+<p class="muted">写真と記録はこの端末の中だけに保存されます。顔認識テンプレートは作らず、服装の色と体格の特徴で照合します。</p>
+<video id="cam" autoplay playsinline muted></video>
+<div class="row">
+  <button class="primary" id="startBtn">カメラ開始</button>
+  <button id="flipBtn">前後切替</button>
+  <button id="shotBtn">今すぐ撮影</button>
+  <button id="autoBtn">自動撮影：OFF</button>
+</div>
+<div class="row">
+  <label>場所の名前 <input type="text" id="placeLabel" placeholder="例：駅前"></label>
+</div>
+<div class="card">
+  <div class="row">
+    <label>別の場所で <input type="number" id="alertCount" min="2" max="10"> 回見たら知らせる</label>
+    <label>自動撮影の間隔 <input type="number" id="intervalSec" min="2" max="60"> 秒</label>
+  </div>
+  <p class="muted" id="status">カメラ未開始</p>
+</div>
+<h2 style="font-size:16px">注意人物の候補</h2>
+<div id="clusters"></div>
+<h2 style="font-size:16px">撮影記録</h2>
+<div id="records"></div>
+<button id="clearBtn">記録をすべて消す</button>
+
+<script type="application/json" id="game-params">
+{"buildId":"TEST 2026-1213a","similarityThreshold":0.82,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"personScoreMin":0.5}
+</script>
+<script src="src/logic.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const params = JSON.parse(document.getElementById('game-params').textContent);
+document.getElementById('buildId').textContent = params.buildId;
+const $ = id => document.getElementById(id);
+$('alertCount').value = params.alertPlaceCount;
+$('intervalSec').value = params.autoIntervalSec;
+
+let stream = null, facing = 'environment', autoTimer = null, model = null;
+let sightings = JSON.parse(localStorage.getItem('sd_sightings') || '[]');
+let excludedKeys = JSON.parse(localStorage.getItem('sd_excluded') || '[]');
+let alertedKeys = new Set(JSON.parse(localStorage.getItem('sd_alerted') || '[]'));
+
+function save() {
+  localStorage.setItem('sd_sightings', JSON.stringify(sightings));
+  localStorage.setItem('sd_excluded', JSON.stringify(excludedKeys));
+  localStorage.setItem('sd_alerted', JSON.stringify([...alertedKeys]));
+}
+function setStatus(t) { $('status').textContent = t; }
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+  $('cam').srcObject = stream;
+  setStatus('カメラ開始（' + (facing === 'environment' ? '背面' : '前面') + '）');
+  if (!model && window.cocoSsd) {
+    setStatus('人物検出モデルを読み込み中…');
+    try { model = await cocoSsd.load(); setStatus('準備完了'); }
+    catch (e) { setStatus('モデル読込失敗：画面全体の特徴で記録します'); }
+  }
+}
+$('startBtn').onclick = () => startCamera().catch(e => setStatus('カメラを開始できません：' + e.message));
+$('flipBtn').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera().catch(e => setStatus(e.message)); };
+$('autoBtn').onclick = () => {
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; $('autoBtn').textContent = '自動撮影：OFF'; }
+  else {
+    autoTimer = setInterval(capture, Math.max(2, +$('intervalSec').value || params.autoIntervalSec) * 1000);
+    $('autoBtn').textContent = '自動撮影：ON';
+  }
+};
+$('shotBtn').onclick = capture;
+$('clearBtn').onclick = () => { if (confirm('記録をすべて消しますか')) { sightings = []; excludedKeys = []; alertedKeys.clear(); save(); render(); } };
+$('alertCount').onchange = render;
+
+function getPlace() {
+  return new Promise(resolve => {
+    const label = $('placeLabel').value.trim();
+    if (!navigator.geolocation) return resolve({ label });
+    navigator.geolocation.getCurrentPosition(
+      p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, label }),
+      () => resolve({ label }), { timeout: 3000, maximumAge: 60000 });
+  });
+}
+
+// 人物領域の上半身・下半身の色ヒストグラム＋体格比を特徴にする
+function featureFromRegion(canvas, x, y, w, h) {
+  const ctx = canvas.getContext('2d');
+  const bins = 4, feat = [];
+  for (const half of [0, 1]) {
+    const hist = new Array(bins * bins * bins).fill(0);
+    const y0 = Math.floor(y + h * half / 2), hh = Math.max(1, Math.floor(h / 2));
+    const img = ctx.getImageData(Math.floor(x), y0, Math.max(1, Math.floor(w)), hh).data;
+    let n = 0;
+    for (let i = 0; i < img.length; i += 16) {
+      const r = Math.min(bins - 1, img[i] * bins / 256 | 0);
+      const g = Math.min(bins - 1, img[i + 1] * bins / 256 | 0);
+      const b = Math.min(bins - 1, img[i + 2] * bins / 256 | 0);
+      hist[(r * bins + g) * bins + b]++; n++;
+    }
+    for (const v of hist) feat.push(n ? v / n : 0);
+  }
+  feat.push(Math.min(1, w / Math.max(1, h))); // 体格比
+  return feat;
+}
+
+async function capture() {
+  const video = $('cam');
+  if (!stream || !video.videoWidth) { setStatus('先にカメラを開始してください'); return; }
+  const canvas = document.createElement('canvas');
+  const scale = 480 / video.videoWidth;
+  canvas.width = 480; canvas.height = Math.round(video.videoHeight * scale);
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  const place = await getPlace();
+  const time = new Date().toISOString();
+  let boxes = [];
+  if (model) {
+    const preds = await model.detect(canvas);
+    boxes = preds.filter(p => p.class === 'person' && p.score >= params.personScoreMin).map(p => p.bbox);
+  }
+  if (!boxes.length) boxes = [[canvas.width * 0.25, canvas.height * 0.1, canvas.width * 0.5, canvas.height * 0.8]];
+  const thumb = canvas.toDataURL('image/jpeg', 0.55);
+  for (const [x, y, w, h] of boxes) {
+    sightings.push({ id: Date.now() + Math.random(), time, place, feature: featureFromRegion(canvas, x, y, w, h), thumb });
+  }
+  save();
+  setStatus(boxes.length + '人を記録しました（' + new Date(time).toLocaleTimeString() + '）');
+  render();
+}
+
+function clusterKey(c) { return c.members.map(m => m.id).sort().join(','); }
+
+function render() {
+  const p = { ...params, alertPlaceCount: Math.max(2, +$('alertCount').value || params.alertPlaceCount) };
+  const clusters = StalkerLogic.clusterSightings(sightings, p);
+  for (const c of clusters) c.excluded = excludedKeys.includes(clusterKey(c));
+  for (const c of clusters) c.isAlert = !c.excluded && c.distinctPlaces >= p.alertPlaceCount;
+
+  $('clusters').innerHTML = clusters.length ? '' : '<p class="muted">まだ記録がありません</p>';
+  for (const c of clusters) {
+    const div = document.createElement('div');
+    div.className = 'card' + (c.isAlert ? ' alert' : '');
+    const first = c.members[0];
+    div.innerHTML = '<div class="row"><img class="thumb" src="' + (first.thumb || '') + '">' +
+      '<div>' + (c.isAlert ? '<b>注意：別の場所で' + c.distinctPlaces + '回現れています</b><br>' : '') +
+      '出現 ' + c.sightingCount + '回／別の場所 ' + c.distinctPlaces + 'か所' +
+      (c.excluded ? '<br>知り合いとして除外中' : '') + '<br>' +
+      c.members.map(m => new Date(m.time).toLocaleString() + ' ' + ((m.place && m.place.label) || (m.place && m.place.lat ? m.place.lat.toFixed(4) + ',' + m.place.lon.toFixed(4) : '場所不明'))).join('<br>') +
+      '</div></div>';
+    const btn = document.createElement('button');
+    btn.textContent = c.excluded ? '除外を解除' : '知り合いとして除外';
+    btn.onclick = () => {
+      const k = clusterKey(c);
+      excludedKeys = c.excluded ? excludedKeys.filter(x => x !== k) : [...excludedKeys, k];
+      save(); render();
+    };
+    div.appendChild(btn);
+    $('clusters').appendChild(div);
+
+    if (c.isAlert && !alertedKeys.has(clusterKey(c))) {
+      alertedKeys.add(clusterKey(c)); save();
+      if (window.Notification && Notification.permission === 'granted') {
+        new Notification('記録を確認してください', { body: '気になる記録があります。アプリを開いて確認してください。' });
+      } else if (window.Notification && Notification.permission === 'default') {
+        Notification.requestPermission();
+      }
+    }
+  }
+  $('records').innerHTML = sightings.slice().reverse().map(m =>
+    '<div class="card"><div class="row"><img class="thumb" src="' + (m.thumb || '') + '"><div>' +
+    new Date(m.time).toLocaleString() + '<br>' + ((m.place && m.place.label) || '場所名なし') +
+    (m.place && m.place.lat ? '<br>' + m.place.lat.toFixed(5) + ', ' + m.place.lon.toFixed(5) : '') +
+    '</div></div></div>').join('') || '<p class="muted">まだ記録がありません</p>';
+}
+render();
+</script>
+</body>
+</html>
