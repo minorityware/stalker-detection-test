@@ -40,10 +40,10 @@
 <p class="muted">気になる人がいたら、下の大きなボタンを押すだけです。記録はこの端末の中だけに保存されます。</p>
 <video id="cam" autoplay playsinline muted></video>
 <button id="bigBtn">記録する（3秒）</button>
-<p class="muted" style="text-align:center;margin:2px 0 8px">押すとカメラが起動し、3秒間記録します。音は出ません。</p>
+<p class="muted" style="text-align:center;margin:2px 0 8px">押すと前面カメラが起動し、3秒間記録します。振り返らなくて大丈夫です。音は出ません。</p>
 <div class="row">
   <button class="primary" id="startBtn">カメラ開始</button>
-  <button id="flipBtn">前後切替</button>
+  <button id="flipBtn">前後切替（今：前面）</button>
   <button id="shotBtn">今すぐ撮影</button>
   <button id="burstBtn">動画で撮影（3秒）</button>
   <button id="autoBtn">自動撮影：OFF</button>
@@ -89,7 +89,7 @@
 <p class="muted">通知は「お知らせ」という控えめな文面だけです。書き出しは日時と場所の一覧（テキスト）で、写真は含みません。</p>
 
 <script type="application/json" id="game-params">
-{"buildId":"TEST 2026-1213f","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"personScoreMin":0.5,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
+{"buildId":"TEST 2026-1213g","similarityThreshold":0.82,"candidateThreshold":0.75,"candidateMax":3,"placeRadiusM":200,"alertPlaceCount":3,"autoIntervalSec":5,"keepDays":0,"burstSec":3,"burstIntervalMs":500,"burstAnalyzeTop":2,"personScoreMin":0.5,"frontPersonScoreMin":0.35,"weights":{"hair":0.15,"upper":0.30,"lower":0.25,"shoes":0.10,"accessory":0.10,"silhouette":0.07,"pattern":0.03}}
 </script>
 <script src="src/logic.js"></script>
 <script>
@@ -99,7 +99,7 @@ const $ = id => document.getElementById(id);
 $('alertCount').value = params.alertPlaceCount;
 $('intervalSec').value = params.autoIntervalSec;
 
-let stream = null, facing = 'environment', autoTimer = null, model = null;
+let stream = null, facing = 'user', autoTimer = null, model = null; // 既定は前面カメラ（振り返らずに記録できる）
 function safeParse(key, fallback) {
   try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; }
   catch (e) { return fallback; }
@@ -365,7 +365,8 @@ async function detectBoxes(canvas) {
   if (model) {
     try {
       const preds = await model.detect(canvas);
-      const boxes = preds.filter(p => p.class === 'person' && p.score >= params.personScoreMin).map(p => p.bbox);
+      const scoreMin = facing === 'user' ? params.frontPersonScoreMin : params.personScoreMin;
+      const boxes = preds.filter(p => p.class === 'person' && p.score >= scoreMin).map(p => p.bbox);
       if (boxes.length) return boxes;
     } catch (e) { /* フォールバックへ */ }
   }
